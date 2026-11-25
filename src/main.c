@@ -16,7 +16,9 @@ int main() {
   // when running tests.
   printf("Logs from your program will appear here!\n");
 
-  int server_fd, client_addr_len;
+  int server_fd;
+
+  socklen_t client_addr_len;
   struct sockaddr_in client_addr;
 
   server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -63,7 +65,31 @@ int main() {
   }
   printf("Client connected\n");
 
-  char *response = "HTTP/1.1 200 OK\r\n\r\n";
+  char request[1024];
+
+  ssize_t bytes_read = read(client_fd, request, sizeof(request) - 1);
+  request[1023] = '\0';
+
+  if (bytes_read < 0) {
+    printf("Read failed");
+    return 1;
+  }
+
+  int i = 0;
+  char token = request[i];
+
+  for (; token != '/'; i++) {
+    token = request[i];
+  }
+
+  char *response;
+
+  if (request[i] == ' ') {
+    response = "HTTP/1.1 200 OK\r\n\r\n";
+  } else {
+    response = "HTTP/1.1 404 Not Found\r\n\r\n";
+  }
+
   send(client_fd, response, strlen(response), 0);
 
   close(client_fd);
