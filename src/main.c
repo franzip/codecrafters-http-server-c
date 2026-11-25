@@ -54,12 +54,19 @@ int main() {
   printf("Waiting for a client to connect...\n");
   client_addr_len = sizeof(client_addr);
 
-  accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
+  int client_fd =
+      accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
+
+  if (client_fd < 0) {
+    printf("Accept failed: %s \n", strerror(errno));
+    return 1;
+  }
   printf("Client connected\n");
 
   char *response = "HTTP/1.1 200 OK\r\n\r\n";
-  write(server_fd, response, strlen(response));
+  send(client_fd, response, strlen(response), 0);
 
+  close(client_fd);
   close(server_fd);
 
   return 0;
