@@ -7,13 +7,78 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#define COLON 58
+#define SPACE 32
+#define DEL_ASCII 47
 #define DELIMITER "/"
-#define MATCH_PATTERN "echo"
+#define ROOT_URI "/"
+#define ECHO_URI "/echo"
+#define USER_AGENT_URI "/user-agent"
+#define RESPONSE_OK "HTTP/1.1 200 OK\r\n\r\n"
+#define RESPONSE_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
 
-void cleanup(int client, int server, char *uri) {
-  free(uri);
-  close(client);
-  close(server);
+char *build_response(char *request) {
+
+  char *headers = strstr(request, "User-Agent");
+  char *url = strstr(request, " ");
+  url = strtok(url, " ");
+  char *response;
+
+  if (url == NULL) {
+    return strdup(RESPONSE_NOT_FOUND);
+  }
+
+  if (strcmp(url, ROOT_URI) == 0) {
+    return strdup(RESPONSE_OK);
+  }
+
+  size_t prefix_len = strlen(ECHO_URI);
+
+  char next = url[prefix_len];
+
+  const char *fmt = "HTTP/1.1 200 OK\r\nContent-Type: "
+                    "text/plain\r\nContent-Length: %zu\r\n\r\n%s";
+
+  if (strncmp(url, ECHO_URI, strlen(ECHO_URI)) == 0 &&
+      (next == SPACE || next == DEL_ASCII)) {
+    char *echoed = strtok(url, DELIMITER);
+    echoed = strtok(NULL, DELIMITER);
+
+    if (echoed == NULL) {
+      return strdup(RESPONSE_OK);
+    }
+
+    int clen = strlen(echoed);
+
+    int needed = snprintf(NULL, 0, fmt, clen, echoed) + 1;
+
+    response = malloc(needed);
+
+    snprintf(response, needed, fmt, clen, echoed);
+    return strdup(response);
+  }
+
+  if (strcmp(url, USER_AGENT_URI) == 0) {
+    char *user_agent_head = strtok(headers, "\n\r");
+    int i = 0;
+
+    while (user_agent_head[i] != SPACE) {
+      i++;
+    }
+
+    char *user_agent = &user_agent_head[i + 1];
+    int clen = strlen(user_agent);
+    user_agent[clen] = '\0';
+
+    int needed = snprintf(NULL, 0, fmt, clen, user_agent) + 1;
+
+    response = malloc(needed);
+
+    snprintf(response, (size_t)needed, fmt, clen, user_agent);
+    return strdup(response);
+  }
+
+  return strdup(RESPONSE_NOT_FOUND);
 }
 
 int main() {
@@ -84,51 +149,11 @@ int main() {
     return 1;
   }
 
-  char *match = strtok(request, " ");
-  match = strtok(NULL, " ");
-  char *uri = malloc(sizeof(match));
-  strcpy(uri, match);
-
-  match = strtok(uri, DELIMITER);
-
-  char *response;
-
-  if (match == NULL) {
-    response = "HTTP/1.1 200 OK\r\n\r\n";
-    send(client_fd, response, strlen(response), 0);
-    cleanup(client_fd, server_fd, uri);
-    return 0;
-  }
-
-  if (strcmp(match, MATCH_PATTERN) != 0) {
-    response = "HTTP/1.1 404 Not Found\r\n\r\n";
-    send(client_fd, response, strlen(response), 0);
-    cleanup(client_fd, server_fd, uri);
-    return 0;
-  }
-
-  match = strtok(NULL, DELIMITER);
-  int clen = strlen(match);
-
-  const char *fmt = "HTTP/1.1 200 OK\r\nContent-Type: "
-                    "text/plain\r\nContent-Length: %zu\r\n\r\n%s";
-
-  int needed = snprintf(NULL, 0, fmt, clen, match) + 1;
-  if (needed < 0) {
-    return -1;
-  }
-
-  response = malloc(needed);
-
-  if (!response) {
-    return -1;
-  }
-
-  snprintf(response, needed, fmt, clen, match);
+  char *response = build_response(request);
 
   send(client_fd, response, strlen(response), 0);
-
-  cleanup(client_fd, server_fd, uri);
+  close(client_fd);
+  close(server_fd);
   free(response);
 
   return 0;
