@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,11 +15,27 @@
 #define ROOT_URI "/"
 #define ECHO_URI "/echo"
 #define USER_AGENT_URI "/user-agent"
-#define RESPONSE_OK "HTTP/1.1 200 OK\r\n\r\n"
+#define RESPONSE_EMPTY_OK "HTTP/1.1 200 OK\r\n\r\n"
+#define RESPONSE_OK                                                            \
+  "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "            \
+  "%zu\r\n\r\n%s"
 #define RESPONSE_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
 
-char *build_response(char *request) {
+char *make_response(char *body) {
+  size_t res_size = snprintf(NULL, 0, RESPONSE_OK, strlen(body), body) + 1;
+  size_t content_size = strlen(body);
+  char *response = malloc(res_size);
 
+  if (response == NULL) {
+    return NULL;
+  }
+
+  snprintf(response, res_size, RESPONSE_OK, content_size, body);
+
+  return response;
+}
+
+char *build_response(char *request) {
   char *headers = strstr(request, "User-Agent");
   char *url = strstr(request, " ");
   url = strtok(url, " ");
@@ -29,32 +46,26 @@ char *build_response(char *request) {
   }
 
   if (strcmp(url, ROOT_URI) == 0) {
-    return strdup(RESPONSE_OK);
+    return strdup(RESPONSE_EMPTY_OK);
   }
 
   size_t prefix_len = strlen(ECHO_URI);
 
   char next = url[prefix_len];
 
-  const char *fmt = "HTTP/1.1 200 OK\r\nContent-Type: "
-                    "text/plain\r\nContent-Length: %zu\r\n\r\n%s";
-
   if (strncmp(url, ECHO_URI, strlen(ECHO_URI)) == 0 &&
       (next == SPACE || next == DEL_ASCII)) {
-    char *echoed = strtok(url, DELIMITER);
-    echoed = strtok(NULL, DELIMITER);
+
+    (void)strtok(url, DELIMITER);
+
+    char *echoed = strtok(NULL, DELIMITER);
 
     if (echoed == NULL) {
-      return strdup(RESPONSE_OK);
+      return strdup(RESPONSE_EMPTY_OK);
     }
 
-    int clen = strlen(echoed);
+    char *response = make_response(echoed);
 
-    int needed = snprintf(NULL, 0, fmt, clen, echoed) + 1;
-
-    response = malloc(needed);
-
-    snprintf(response, needed, fmt, clen, echoed);
     return strdup(response);
   }
 
@@ -67,18 +78,46 @@ char *build_response(char *request) {
     }
 
     char *user_agent = &user_agent_head[i + 1];
-    int clen = strlen(user_agent);
+    size_t clen = strlen(user_agent);
     user_agent[clen] = '\0';
 
-    int needed = snprintf(NULL, 0, fmt, clen, user_agent) + 1;
+    char *response = make_response(user_agent);
 
-    response = malloc(needed);
-
-    snprintf(response, (size_t)needed, fmt, clen, user_agent);
     return strdup(response);
   }
 
   return strdup(RESPONSE_NOT_FOUND);
+}
+
+void *handle_request(void *arg) {
+  int *client_fd_ptr = (int *)arg;
+  int client_fd = *client_fd_ptr;
+
+  printf("Handling request for %d\n", client_fd);
+  char request[1024];
+
+  ssize_t bytes_read = recv(client_fd, request, sizeof(request) - 1, 0);
+  request[1023] = '\0';
+
+  if (bytes_read < 0) {
+    free(client_fd_ptr);
+    printf("Read failed");
+    return NULL;
+  }
+
+  char *response = build_response(request);
+
+  if (response == NULL) {
+    printf("Error");
+    return NULL;
+  }
+
+  send(client_fd, response, strlen(response), 0);
+  close(client_fd);
+  free(client_fd_ptr);
+  free(response);
+
+  return NULL;
 }
 
 int main() {
@@ -91,9 +130,6 @@ int main() {
   printf("Logs from your program will appear here!\n");
 
   int server_fd;
-
-  socklen_t client_addr_len;
-  struct sockaddr_in client_addr;
 
   server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd == -1) {
@@ -127,34 +163,45 @@ int main() {
     return 1;
   }
 
-  printf("Waiting for a client to connect...\n");
-  client_addr_len = sizeof(client_addr);
+  while (1) {
+    socklen_t client_addr_len;
+    struct sockaddr_in client_addr;
 
-  int client_fd =
-      accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
+    printf("Waiting for a client to connect...\n");
+    client_addr_len = sizeof(client_addr);
 
-  if (client_fd < 0) {
-    printf("Accept failed: %s \n", strerror(errno));
-    return 1;
+    int client_fd =
+        accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
+
+    if (client_fd < 0) {
+      printf("Accept failed: %s \n", strerror(errno));
+      return 1;
+    }
+    printf("Client connected\n");
+
+    int *client_fd_ptr = malloc(sizeof(int));
+
+    if (client_fd_ptr == NULL) {
+      printf("malloc failed: %s \n", strerror(errno));
+      return 1;
+    }
+
+    // pass the copied fd
+    *client_fd_ptr = client_fd;
+
+    pthread_t tid;
+
+    if (pthread_create(&tid, NULL, handle_request, client_fd_ptr) != 0) {
+      free(client_fd_ptr);
+      close(client_fd);
+      printf("Failure: %s \n", strerror(errno));
+      return 1;
+    } else {
+      pthread_detach(tid);
+    }
   }
-  printf("Client connected\n");
 
-  char request[1024];
-
-  ssize_t bytes_read = read(client_fd, request, sizeof(request) - 1);
-  request[1023] = '\0';
-
-  if (bytes_read < 0) {
-    printf("Read failed");
-    return 1;
-  }
-
-  char *response = build_response(request);
-
-  send(client_fd, response, strlen(response), 0);
-  close(client_fd);
   close(server_fd);
-  free(response);
 
   return 0;
 }
