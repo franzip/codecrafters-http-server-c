@@ -15,14 +15,83 @@
 #define ROOT_URI "/"
 #define ECHO_URI "/echo"
 #define USER_AGENT_URI "/user-agent"
+#define FILES_URI "/files/"
 #define RESPONSE_EMPTY_OK "HTTP/1.1 200 OK\r\n\r\n"
-#define RESPONSE_OK                                                            \
-  "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "            \
+#define RESPONSE_TEXT_OK                                                       \
+  "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: "                    \
+  "%zu\r\n\r\n%s"
+#define RESPONSE_BIN_OK                                                        \
+  "HTTP/1.1 200 OK\r\nContent-Type: "                                          \
+  "application/octet-stream\r\nContent-Length: "                               \
   "%zu\r\n\r\n%s"
 #define RESPONSE_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
 
-char *make_response(char *body) {
-  size_t res_size = snprintf(NULL, 0, RESPONSE_OK, strlen(body), body) + 1;
+typedef struct server_opts {
+  unsigned int file_srv_mounted : 1;
+  char *file_path;
+} server_opts;
+
+typedef struct request_ctx {
+  server_opts *opts;
+  int *client_fd;
+} request_ctx;
+
+void cleanup_res(request_ctx *req) {
+  free(req->client_fd);
+  free(req->opts);
+  free(req);
+}
+
+server_opts *get_server_opts(int argc, char **argv) {
+  server_opts *opts = malloc(sizeof(*opts));
+
+  if (opts == NULL) {
+    free(opts);
+    return NULL;
+  }
+
+  opts->file_path = NULL;
+  opts->file_srv_mounted = 0;
+
+  if (argc >= 3 && strcmp(argv[1], "--directory") == 0) {
+    const char *orig_path = argv[2];
+    size_t len = strlen(orig_path);
+    char *path = NULL;
+
+    if (len > 0 && orig_path[len - 1] != '/') {
+      path = malloc(len + 2);
+
+      if (path == NULL) {
+        printf("Malloc failed: %s \n", strerror(errno));
+        free(opts);
+        return NULL;
+      }
+
+      memcpy(path, orig_path, len);
+      path[len] = '/';
+      path[len + 1] = '\0';
+    } else {
+      path = malloc(len + 1);
+
+      if (path == NULL) {
+        free(opts);
+        printf("Malloc failed: %s \n", strerror(errno));
+        return NULL;
+      }
+
+      memcpy(path, orig_path, len + 1);
+    }
+
+    opts->file_path = path;
+    opts->file_srv_mounted = 1;
+  }
+
+  return opts;
+}
+
+char *make_response(const char *body, const char *content_type) {
+  size_t res_size =
+      snprintf(NULL, 0, RESPONSE_TEXT_OK, content_type, strlen(body), body) + 1;
   size_t content_size = strlen(body);
   char *response = malloc(res_size);
 
@@ -30,16 +99,17 @@ char *make_response(char *body) {
     return NULL;
   }
 
-  snprintf(response, res_size, RESPONSE_OK, content_size, body);
+  snprintf(response, res_size, RESPONSE_TEXT_OK, content_type, content_size,
+           body);
 
   return response;
 }
 
-char *build_response(char *request) {
+char *build_response(char *request, const server_opts *srv_opts) {
+  int serve_files = srv_opts->file_srv_mounted;
   char *headers = strstr(request, "User-Agent");
   char *url = strstr(request, " ");
   url = strtok(url, " ");
-  char *response;
 
   if (url == NULL) {
     return strdup(RESPONSE_NOT_FOUND);
@@ -58,15 +128,15 @@ char *build_response(char *request) {
 
     (void)strtok(url, DELIMITER);
 
-    char *echoed = strtok(NULL, DELIMITER);
+    const char *echoed = strtok(NULL, DELIMITER);
 
     if (echoed == NULL) {
       return strdup(RESPONSE_EMPTY_OK);
     }
 
-    char *response = make_response(echoed);
+    char *response = make_response(echoed, "text/plain");
 
-    return strdup(response);
+    return response;
   }
 
   if (strcmp(url, USER_AGENT_URI) == 0) {
@@ -81,16 +151,64 @@ char *build_response(char *request) {
     size_t clen = strlen(user_agent);
     user_agent[clen] = '\0';
 
-    char *response = make_response(user_agent);
+    char *response = make_response(user_agent, "text/plain");
 
-    return strdup(response);
+    return response;
+  }
+
+  if (strncmp(url, FILES_URI, strlen(FILES_URI)) == 0 && serve_files) {
+    const char *mount_path = srv_opts->file_path;
+
+    (void)strtok(url, DELIMITER);
+    const char *filename = strtok(NULL, DELIMITER);
+
+    size_t needed = strlen(mount_path) + strlen(filename) + 1;
+
+    char *file_path = malloc(needed);
+    if (file_path == NULL) {
+      perror("malloc");
+      return strdup(RESPONSE_NOT_FOUND);
+    }
+
+    snprintf(file_path, needed, "%s%s", mount_path, filename);
+
+    FILE *fp = fopen(file_path, "r");
+
+    if (fp == NULL) {
+      return strdup(RESPONSE_NOT_FOUND);
+    }
+
+    fseek(fp, 0, SEEK_END);
+    long fsize = ftell(fp);
+    size_t len = (size_t)fsize;
+
+    rewind(fp);
+
+    char *data = malloc(len + 1);
+
+    if (data == NULL) {
+      printf("Malloc failed: %s \n", strerror(errno));
+      return NULL;
+    }
+
+    data[len] = '\0';
+
+    fread(data, 1, len, fp);
+
+    char *response = make_response(data, "application/octet-stream");
+
+    fclose(fp);
+
+    return response;
   }
 
   return strdup(RESPONSE_NOT_FOUND);
 }
 
 void *handle_request(void *arg) {
-  int *client_fd_ptr = (int *)arg;
+  const request_ctx *req_ctx = (request_ctx *)arg;
+  const server_opts *srv_opts = req_ctx->opts;
+  int *client_fd_ptr = req_ctx->client_fd;
   int client_fd = *client_fd_ptr;
 
   printf("Handling request for %d\n", client_fd);
@@ -105,7 +223,7 @@ void *handle_request(void *arg) {
     return NULL;
   }
 
-  char *response = build_response(request);
+  char *response = build_response(request, srv_opts);
 
   if (response == NULL) {
     printf("Error");
@@ -120,10 +238,12 @@ void *handle_request(void *arg) {
   return NULL;
 }
 
-int main() {
+int main(int argc, char **argv) {
   // Disable output buffering
   setbuf(stdout, NULL);
   setbuf(stderr, NULL);
+
+  server_opts *srv_opts = get_server_opts(argc, argv);
 
   // You can use print statements as follows for debugging, they'll be visible
   // when running tests.
@@ -191,9 +311,18 @@ int main() {
 
     pthread_t tid;
 
-    if (pthread_create(&tid, NULL, handle_request, client_fd_ptr) != 0) {
-      free(client_fd_ptr);
-      close(client_fd);
+    request_ctx *req_ctx = malloc(sizeof(*req_ctx));
+
+    if (req_ctx == NULL) {
+      printf("Malloc failed: %s \n", strerror(errno));
+      return 1;
+    }
+
+    req_ctx->client_fd = client_fd_ptr;
+    req_ctx->opts = srv_opts;
+
+    if (pthread_create(&tid, NULL, handle_request, req_ctx) != 0) {
+      cleanup_res(req_ctx);
       printf("Failure: %s \n", strerror(errno));
       return 1;
     } else {
