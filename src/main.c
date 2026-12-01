@@ -209,7 +209,11 @@ char *parse_encoding(const char *raw_req) {
     encoding = strtok(NULL, ",");
   }
 
-  return strcmp(encoding, "gzip") == 0 ? encoding : NULL;
+  if (encoding == NULL || strcmp(encoding, "gzip") != 0) {
+    return NULL;
+  }
+
+  return encoding;
 }
 
 request_params *parse_request_params(const char *raw_req) {
