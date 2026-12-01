@@ -9,10 +9,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define COLON 58
-#define SPACE 32
+#define MB(x) ((x) << 20)
+
 #define DEL_ASCII 47
-#define MAX_BODY_SIZE 2048
+#define MAX_BODY_SIZE MB(1)
 #define DELIMITER "/"
 #define ROOT_URI "/"
 #define ECHO_URI "/echo"
@@ -143,42 +143,28 @@ request_body *parse_request_body(const char *raw_req) {
 
   long parsed_size = strtol(content_ptr + start, &end_ptr, 10);
 
-  while (isspace(content_ptr[end])) {
-    end++;
-  }
+  char *body_start = strstr(raw_req, "\r\n\r\n");
 
-  start = end;
-
-  while (content_ptr[end] != '\0') {
-    end++;
-  }
-
-  size_t computed_size = end - start;
-
-  if (computed_size != (size_t)parsed_size) {
+  if (body_start == NULL) {
     return NULL;
   }
 
-  char *body = malloc(computed_size + 1);
+  body_start += 4;
 
-  if (body == NULL) {
-    printf("Malloc failed: %s \n", strerror(errno));
+  size_t body_size = strlen(body_start);
+
+  if (body_size != (size_t)parsed_size) {
     return NULL;
   }
-
-  memcpy(body, content_ptr + start, computed_size);
-
-  body[end - start] = '\0';
 
   request_body *req = malloc(sizeof(*req));
 
   if (req == NULL) {
-    free(body);
     printf("Malloc failed: %s \n", strerror(errno));
     return NULL;
   }
 
-  req->body = body;
+  req->body = body_start;
   req->length = (size_t)parsed_size;
 
   return req;
@@ -277,7 +263,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
   char next = url[prefix_len];
 
   if (strncmp(url, ECHO_URI, strlen(ECHO_URI)) == 0 &&
-      (next == SPACE || next == DEL_ASCII)) {
+      (isspace(next) || next == DEL_ASCII)) {
     free(req_params);
     (void)strtok(url, DELIMITER);
 
@@ -298,7 +284,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
     char *user_agent_head = strtok(headers, "\n\r");
     int i = 0;
 
-    while (user_agent_head[i] != SPACE) {
+    while (!isspace(user_agent_head[i])) {
       i++;
     }
 
@@ -364,7 +350,6 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
       if (req_body == NULL) {
         free(req_params);
-        free(req_body);
         return strdup(RESPONSE_BAD_REQUEST);
       }
 
@@ -374,14 +359,12 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
       if (fp == NULL) {
         free(req_params);
-        free(req_body);
         return strdup(RESPONSE_BAD_REQUEST);
       }
 
       fprintf(fp, "%s", body);
       fclose(fp);
       free(req_params);
-      free(req_body);
 
       return strdup(RESPONSE_CREATED_OK);
     } else {
