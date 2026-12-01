@@ -22,6 +22,10 @@
 #define RESPONSE_PAYLOAD_TOO_LARGE "HTTP/1.1 413 Payload Too Large\r\n\r\n"
 #define RESPONSE_EMPTY_OK "HTTP/1.1 200 OK\r\n\r\n"
 #define RESPONSE_CREATED_OK "HTTP/1.1 201 Created\r\n\r\n"
+#define RESPONSE_TEXT_OK_COMPRESSED                                            \
+  "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Encoding: "                  \
+  "gzip\r\nContent-Length: "                                                   \
+  "%zu\r\n\r\n%s"
 #define RESPONSE_TEXT_OK                                                       \
   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: "                    \
   "%zu\r\n\r\n%s"
@@ -35,6 +39,7 @@ typedef struct server_opts {
 typedef struct request_params {
   char *url;
   char *method;
+  char *compression;
 } request_params;
 
 typedef struct request_body {
@@ -100,18 +105,20 @@ server_opts *get_server_opts(int argc, char **argv) {
   return opts;
 }
 
-char *make_response(const char *body, const char *content_type) {
-  int res_size =
-      snprintf(NULL, 0, RESPONSE_TEXT_OK, content_type, strlen(body), body) + 1;
+char *make_response(const char *body, const char *content_type,
+                    const char *compression) {
   size_t content_size = strlen(body);
+  char *fmt = compression ? RESPONSE_TEXT_OK_COMPRESSED : RESPONSE_TEXT_OK;
+
+  int res_size = snprintf(NULL, 0, fmt, content_type, content_size, body) + 1;
+
   char *response = malloc((size_t)res_size);
 
   if (response == NULL) {
     return NULL;
   }
 
-  snprintf(response, (size_t)res_size, RESPONSE_TEXT_OK, content_type,
-           content_size, body);
+  snprintf(response, (size_t)res_size, fmt, content_type, content_size, body);
 
   return response;
 }
@@ -170,8 +177,40 @@ request_body *parse_request_body(const char *raw_req) {
   return req;
 }
 
-request_params *parse_request_params(const char *raw_req) {
+char *parse_encoding(const char *raw_req) {
+  char *encoding_header = strstr(raw_req, "Accept-Encoding");
 
+  if (encoding_header == NULL) {
+    return NULL;
+  }
+
+  size_t start = 0;
+
+  while (!isspace(encoding_header[start])) {
+    start++;
+  }
+
+  while (isspace(encoding_header[start])) {
+    start++;
+  }
+
+  size_t end = start;
+
+  while (!isspace(encoding_header[end])) {
+    end++;
+  }
+
+  char *encoding = malloc(end - start);
+  memcpy(encoding, encoding_header + start, end - start);
+
+  if (strcmp(encoding, "gzip") != 0) {
+    return NULL;
+  }
+
+  return encoding;
+}
+
+request_params *parse_request_params(const char *raw_req) {
   size_t i = 0;
 
   while (!isspace(raw_req[i])) {
@@ -213,6 +252,8 @@ request_params *parse_request_params(const char *raw_req) {
 
   url[end - start] = '\0';
 
+  char *encoding = parse_encoding(raw_req);
+
   request_params *req = malloc(sizeof(*req));
 
   if (req == NULL) {
@@ -224,6 +265,7 @@ request_params *parse_request_params(const char *raw_req) {
 
   req->method = method;
   req->url = url;
+  req->compression = encoding;
 
   return req;
 }
@@ -231,8 +273,6 @@ request_params *parse_request_params(const char *raw_req) {
 char *build_response(char *raw_req, const server_opts *srv_opts) {
   const int file_srv_mounted = srv_opts->file_srv_mounted;
   const char *mount_path = srv_opts->file_path;
-
-  char *headers = strstr(raw_req, "User-Agent");
 
   request_params *req_params = parse_request_params(raw_req);
 
@@ -242,6 +282,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
   const char *method = req_params->method;
   char *url = req_params->url;
+  const char *compression = req_params->compression;
 
   if (method == NULL) {
     free(req_params);
@@ -274,13 +315,13 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
       return strdup(RESPONSE_EMPTY_OK);
     }
 
-    char *response = make_response(echoed, "text/plain");
+    char *response = make_response(echoed, "text/plain", compression);
 
     return response;
   }
 
   if (strcmp(url, USER_AGENT_URI) == 0) {
-    free(req_params);
+    char *headers = strstr(raw_req, "User-Agent");
     char *user_agent_head = strtok(headers, "\n\r");
     int i = 0;
 
@@ -292,7 +333,9 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
     size_t clen = strlen(user_agent);
     user_agent[clen] = '\0';
 
-    char *response = make_response(user_agent, "text/plain");
+    char *response = make_response(user_agent, "text/plain", compression);
+
+    free(req_params);
 
     return response;
   }
@@ -306,6 +349,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
     char *file_path = malloc(needed);
 
     if (file_path == NULL) {
+      free(req_params);
       printf("Malloc failed: %s \n", strerror(errno));
       return NULL;
     }
@@ -340,13 +384,15 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
       fread(data, 1, len, fp);
 
-      char *response = make_response(data, "application/octet-stream");
+      char *response =
+          make_response(data, "application/octet-stream", compression);
 
       fclose(fp);
+      free(req_params);
 
       return response;
     } else if (strcmp(method, "POST") == 0) {
-      const request_body *req_body = parse_request_body(raw_req);
+      request_body *req_body = parse_request_body(raw_req);
 
       if (req_body == NULL) {
         free(req_params);
@@ -358,6 +404,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
       FILE *fp = fopen(file_path, "w+");
 
       if (fp == NULL) {
+        free(req_body);
         free(req_params);
         return strdup(RESPONSE_BAD_REQUEST);
       }
@@ -365,6 +412,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
       fprintf(fp, "%s", body);
       fclose(fp);
       free(req_params);
+      free(req_body);
 
       return strdup(RESPONSE_CREATED_OK);
     } else {
