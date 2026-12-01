@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
@@ -11,25 +12,35 @@
 #define COLON 58
 #define SPACE 32
 #define DEL_ASCII 47
+#define MAX_BODY_SIZE 2048
 #define DELIMITER "/"
 #define ROOT_URI "/"
 #define ECHO_URI "/echo"
 #define USER_AGENT_URI "/user-agent"
 #define FILES_URI "/files/"
+#define RESPONSE_BAD_REQUEST "HTTP/1.1 400 Bad Request\r\n\r\n"
+#define RESPONSE_PAYLOAD_TOO_LARGE "HTTP/1.1 413 Payload Too Large\r\n\r\n"
 #define RESPONSE_EMPTY_OK "HTTP/1.1 200 OK\r\n\r\n"
+#define RESPONSE_CREATED_OK "HTTP/1.1 201 Created\r\n\r\n"
 #define RESPONSE_TEXT_OK                                                       \
   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: "                    \
-  "%zu\r\n\r\n%s"
-#define RESPONSE_BIN_OK                                                        \
-  "HTTP/1.1 200 OK\r\nContent-Type: "                                          \
-  "application/octet-stream\r\nContent-Length: "                               \
   "%zu\r\n\r\n%s"
 #define RESPONSE_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
 
 typedef struct server_opts {
-  unsigned int file_srv_mounted : 1;
   char *file_path;
+  unsigned int file_srv_mounted : 1;
 } server_opts;
+
+typedef struct request_params {
+  char *url;
+  char *method;
+} request_params;
+
+typedef struct request_body {
+  size_t length;
+  char *body;
+} request_body;
 
 typedef struct request_ctx {
   server_opts *opts;
@@ -90,32 +101,174 @@ server_opts *get_server_opts(int argc, char **argv) {
 }
 
 char *make_response(const char *body, const char *content_type) {
-  size_t res_size =
+  int res_size =
       snprintf(NULL, 0, RESPONSE_TEXT_OK, content_type, strlen(body), body) + 1;
   size_t content_size = strlen(body);
-  char *response = malloc(res_size);
+  char *response = malloc((size_t)res_size);
 
   if (response == NULL) {
     return NULL;
   }
 
-  snprintf(response, res_size, RESPONSE_TEXT_OK, content_type, content_size,
-           body);
+  snprintf(response, (size_t)res_size, RESPONSE_TEXT_OK, content_type,
+           content_size, body);
 
   return response;
 }
 
-char *build_response(char *request, const server_opts *srv_opts) {
-  int serve_files = srv_opts->file_srv_mounted;
-  char *headers = strstr(request, "User-Agent");
-  char *url = strstr(request, " ");
-  url = strtok(url, " ");
+request_body *parse_request_body(const char *raw_req) {
+  const char *content_ptr = strstr(raw_req, "Content-Length");
+
+  size_t start = 0;
+
+  while (!isspace(content_ptr[start])) {
+    start++;
+  }
+
+  while (isspace(content_ptr[start])) {
+    start++;
+  }
+
+  size_t end = start;
+
+  // this should be a number
+  while (!isspace(content_ptr[end])) {
+    if (!isdigit(content_ptr[end])) {
+      return NULL;
+    }
+    end++;
+  }
+
+  char *end_ptr = NULL;
+
+  long parsed_size = strtol(content_ptr + start, &end_ptr, 10);
+
+  while (isspace(content_ptr[end])) {
+    end++;
+  }
+
+  start = end;
+
+  while (content_ptr[end] != '\0') {
+    end++;
+  }
+
+  size_t computed_size = end - start;
+
+  if (computed_size != (size_t)parsed_size) {
+    return NULL;
+  }
+
+  char *body = malloc(computed_size + 1);
+
+  if (body == NULL) {
+    printf("Malloc failed: %s \n", strerror(errno));
+    return NULL;
+  }
+
+  memcpy(body, content_ptr + start, computed_size);
+
+  body[end - start] = '\0';
+
+  request_body *req = malloc(sizeof(*req));
+
+  if (req == NULL) {
+    free(body);
+    printf("Malloc failed: %s \n", strerror(errno));
+    return NULL;
+  }
+
+  req->body = body;
+  req->length = (size_t)parsed_size;
+
+  return req;
+}
+
+request_params *parse_request_params(const char *raw_req) {
+
+  size_t i = 0;
+
+  while (!isspace(raw_req[i])) {
+    i++;
+  }
+
+  char *method = malloc(i + 1);
+
+  if (method == NULL) {
+    printf("Malloc failed: %s \n", strerror(errno));
+    return NULL;
+  }
+
+  memcpy(method, raw_req, i);
+
+  method[i] = '\0';
+
+  while (isspace(raw_req[i])) {
+    i++;
+  }
+
+  size_t start = i;
+
+  while (!isspace(raw_req[i])) {
+    i++;
+  }
+
+  size_t end = i;
+
+  char *url = malloc(end - start + 1);
 
   if (url == NULL) {
+    free(method);
+    printf("Malloc failed: %s \n", strerror(errno));
+    return NULL;
+  }
+
+  memcpy(url, raw_req + start, end - start);
+
+  url[end - start] = '\0';
+
+  request_params *req = malloc(sizeof(*req));
+
+  if (req == NULL) {
+    free(method);
+    free(url);
+    printf("Malloc failed: %s \n", strerror(errno));
+    return NULL;
+  }
+
+  req->method = method;
+  req->url = url;
+
+  return req;
+}
+
+char *build_response(char *raw_req, const server_opts *srv_opts) {
+  const int file_srv_mounted = srv_opts->file_srv_mounted;
+  const char *mount_path = srv_opts->file_path;
+
+  char *headers = strstr(raw_req, "User-Agent");
+
+  request_params *req_params = parse_request_params(raw_req);
+
+  if (req_params == NULL) {
+    return NULL;
+  }
+
+  const char *method = req_params->method;
+  char *url = req_params->url;
+
+  if (method == NULL) {
+    free(req_params);
+    return NULL;
+  }
+
+  if (url == NULL) {
+    free(req_params);
     return strdup(RESPONSE_NOT_FOUND);
   }
 
   if (strcmp(url, ROOT_URI) == 0) {
+    free(req_params);
     return strdup(RESPONSE_EMPTY_OK);
   }
 
@@ -125,12 +278,13 @@ char *build_response(char *request, const server_opts *srv_opts) {
 
   if (strncmp(url, ECHO_URI, strlen(ECHO_URI)) == 0 &&
       (next == SPACE || next == DEL_ASCII)) {
-
+    free(req_params);
     (void)strtok(url, DELIMITER);
 
     const char *echoed = strtok(NULL, DELIMITER);
 
     if (echoed == NULL) {
+
       return strdup(RESPONSE_EMPTY_OK);
     }
 
@@ -140,6 +294,7 @@ char *build_response(char *request, const server_opts *srv_opts) {
   }
 
   if (strcmp(url, USER_AGENT_URI) == 0) {
+    free(req_params);
     char *user_agent_head = strtok(headers, "\n\r");
     int i = 0;
 
@@ -156,51 +311,85 @@ char *build_response(char *request, const server_opts *srv_opts) {
     return response;
   }
 
-  if (strncmp(url, FILES_URI, strlen(FILES_URI)) == 0 && serve_files) {
-    const char *mount_path = srv_opts->file_path;
-
+  if (strncmp(url, FILES_URI, strlen(FILES_URI)) == 0 && file_srv_mounted) {
     (void)strtok(url, DELIMITER);
     const char *filename = strtok(NULL, DELIMITER);
 
     size_t needed = strlen(mount_path) + strlen(filename) + 1;
 
     char *file_path = malloc(needed);
+
     if (file_path == NULL) {
-      perror("malloc");
-      return strdup(RESPONSE_NOT_FOUND);
-    }
-
-    snprintf(file_path, needed, "%s%s", mount_path, filename);
-
-    FILE *fp = fopen(file_path, "r");
-
-    if (fp == NULL) {
-      return strdup(RESPONSE_NOT_FOUND);
-    }
-
-    fseek(fp, 0, SEEK_END);
-    long fsize = ftell(fp);
-    size_t len = (size_t)fsize;
-
-    rewind(fp);
-
-    char *data = malloc(len + 1);
-
-    if (data == NULL) {
       printf("Malloc failed: %s \n", strerror(errno));
       return NULL;
     }
 
-    data[len] = '\0';
+    snprintf(file_path, needed, "%s%s", mount_path, filename);
 
-    fread(data, 1, len, fp);
+    if (strcmp(method, "GET") == 0) {
 
-    char *response = make_response(data, "application/octet-stream");
+      FILE *fp = fopen(file_path, "r");
 
-    fclose(fp);
+      if (fp == NULL) {
+        free(req_params);
+        return strdup(RESPONSE_NOT_FOUND);
+      }
 
-    return response;
+      fseek(fp, 0, SEEK_END);
+      long fsize = ftell(fp);
+      size_t len = (size_t)fsize;
+
+      rewind(fp);
+
+      char *data = malloc(len + 1);
+
+      if (data == NULL) {
+        free(req_params);
+        fclose(fp);
+        printf("Malloc failed: %s \n", strerror(errno));
+        return NULL;
+      }
+
+      data[len] = '\0';
+
+      fread(data, 1, len, fp);
+
+      char *response = make_response(data, "application/octet-stream");
+
+      fclose(fp);
+
+      return response;
+    } else if (strcmp(method, "POST") == 0) {
+      const request_body *req_body = parse_request_body(raw_req);
+
+      if (req_body == NULL) {
+        free(req_params);
+        free(req_body);
+        return strdup(RESPONSE_BAD_REQUEST);
+      }
+
+      const char *body = req_body->body;
+
+      FILE *fp = fopen(file_path, "w+");
+
+      if (fp == NULL) {
+        free(req_params);
+        free(req_body);
+        return strdup(RESPONSE_BAD_REQUEST);
+      }
+
+      fprintf(fp, "%s", body);
+      fclose(fp);
+      free(req_params);
+      free(req_body);
+
+      return strdup(RESPONSE_CREATED_OK);
+    } else {
+      free(req_params);
+      return strdup(RESPONSE_NOT_FOUND);
+    }
   }
+  free(req_params);
 
   return strdup(RESPONSE_NOT_FOUND);
 }
@@ -211,7 +400,6 @@ void *handle_request(void *arg) {
   int *client_fd_ptr = req_ctx->client_fd;
   int client_fd = *client_fd_ptr;
 
-  printf("Handling request for %d\n", client_fd);
   char request[1024];
 
   ssize_t bytes_read = recv(client_fd, request, sizeof(request) - 1, 0);
@@ -226,7 +414,7 @@ void *handle_request(void *arg) {
   char *response = build_response(request, srv_opts);
 
   if (response == NULL) {
-    printf("Error");
+    printf("Response failed: %s \n", strerror(errno));
     return NULL;
   }
 
@@ -253,6 +441,7 @@ int main(int argc, char **argv) {
 
   server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd == -1) {
+    free(srv_opts);
     printf("Socket creation failed: %s...\n", strerror(errno));
     return 1;
   }
@@ -262,6 +451,7 @@ int main(int argc, char **argv) {
   int reuse = 1;
   if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) <
       0) {
+    free(srv_opts);
     printf("SO_REUSEADDR failed: %s \n", strerror(errno));
     return 1;
   }
@@ -273,12 +463,14 @@ int main(int argc, char **argv) {
   };
 
   if (bind(server_fd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) != 0) {
+    free(srv_opts);
     printf("Bind failed: %s \n", strerror(errno));
     return 1;
   }
 
   int connection_backlog = 5;
   if (listen(server_fd, connection_backlog) != 0) {
+    free(srv_opts);
     printf("Listen failed: %s \n", strerror(errno));
     return 1;
   }
@@ -294,6 +486,7 @@ int main(int argc, char **argv) {
         accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
 
     if (client_fd < 0) {
+      free(srv_opts);
       printf("Accept failed: %s \n", strerror(errno));
       return 1;
     }
@@ -302,6 +495,7 @@ int main(int argc, char **argv) {
     int *client_fd_ptr = malloc(sizeof(int));
 
     if (client_fd_ptr == NULL) {
+      free(srv_opts);
       printf("malloc failed: %s \n", strerror(errno));
       return 1;
     }
@@ -314,6 +508,8 @@ int main(int argc, char **argv) {
     request_ctx *req_ctx = malloc(sizeof(*req_ctx));
 
     if (req_ctx == NULL) {
+      free(client_fd_ptr);
+      free(srv_opts);
       printf("Malloc failed: %s \n", strerror(errno));
       return 1;
     }
