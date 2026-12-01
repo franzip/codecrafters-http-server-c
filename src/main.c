@@ -179,7 +179,7 @@ request_body *parse_request_body(const char *raw_req) {
 
 char *parse_encoding(const char *raw_req) {
   char *encoding_header = strstr(raw_req, "Accept-Encoding");
-
+  printf("%s", encoding_header);
   if (encoding_header == NULL) {
     return NULL;
   }
@@ -194,20 +194,21 @@ char *parse_encoding(const char *raw_req) {
     start++;
   }
 
-  size_t end = start;
+  char *encoding = strtok(encoding_header + start, ",");
 
-  while (!isspace(encoding_header[end])) {
-    end++;
+  while (encoding != NULL) {
+    while (*encoding == ' ' || *encoding == '\t') {
+      encoding++;
+    }
+
+    if (strcmp(encoding, "gzip") == 0) {
+      break;
+    }
+
+    encoding = strtok(NULL, ",");
   }
 
-  char *encoding = malloc(end - start);
-  memcpy(encoding, encoding_header + start, end - start);
-
-  if (strcmp(encoding, "gzip") != 0) {
-    return NULL;
-  }
-
-  return encoding;
+  return strcmp(encoding, "gzip") == 0 ? encoding : NULL
 }
 
 request_params *parse_request_params(const char *raw_req) {
