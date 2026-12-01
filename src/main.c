@@ -108,7 +108,8 @@ server_opts *get_server_opts(int argc, char **argv) {
 char *make_response(const char *body, const char *content_type,
                     const char *compression) {
   size_t content_size = strlen(body);
-  char *fmt = compression ? RESPONSE_TEXT_OK_COMPRESSED : RESPONSE_TEXT_OK;
+  const char *fmt =
+      compression ? RESPONSE_TEXT_OK_COMPRESSED : RESPONSE_TEXT_OK;
 
   int res_size = snprintf(NULL, 0, fmt, content_type, content_size, body) + 1;
 
@@ -179,7 +180,7 @@ request_body *parse_request_body(const char *raw_req) {
 
 char *parse_encoding(const char *raw_req) {
   char *encoding_header = strstr(raw_req, "Accept-Encoding");
-  printf("%s", encoding_header);
+
   if (encoding_header == NULL) {
     return NULL;
   }
@@ -208,7 +209,7 @@ char *parse_encoding(const char *raw_req) {
     encoding = strtok(NULL, ",");
   }
 
-  return strcmp(encoding, "gzip") == 0 ? encoding : NULL
+  return strcmp(encoding, "gzip") == 0 ? encoding : NULL;
 }
 
 request_params *parse_request_params(const char *raw_req) {
