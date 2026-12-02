@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #define MB(x) ((x) << 20)
 
@@ -105,10 +106,33 @@ server_opts *get_server_opts(int argc, char **argv) {
   return opts;
 }
 
-char *make_response(const char *body, const char *content_type,
+char *make_response(const char *in_body, const char *content_type,
                     const char *compression) {
-  size_t content_size = strlen(body);
-  const char *fmt = compression != NULL ? HTTP_OK_COMPRESSED : HTTP_OK;
+  char should_compress =
+      compression != NULL && strcmp(compression, "gzip") == 0;
+  const char *fmt = should_compress ? HTTP_OK_COMPRESSED : HTTP_OK;
+
+  size_t content_size = strlen(in_body);
+  const char *body = in_body;
+
+  if (should_compress) {
+    char *compressed = malloc(content_size);
+    z_stream defstream;
+    defstream.zalloc = Z_NULL;
+    defstream.zfree = Z_NULL;
+    defstream.opaque = Z_NULL;
+    defstream.avail_in = (uInt)content_size + 1;
+    defstream.next_in = (Bytef *)in_body;
+    defstream.avail_out = (uInt)sizeof(compressed);
+    defstream.next_out = (Bytef *)compressed;
+
+    deflateInit(&defstream, Z_BEST_COMPRESSION);
+    deflate(&defstream, Z_FINISH);
+    deflateEnd(&defstream);
+
+    content_size = sizeof(compressed);
+    body = compressed;
+  }
 
   int res_size = snprintf(NULL, 0, fmt, content_type, content_size, body) + 1;
 
@@ -207,7 +231,7 @@ char *parse_encoding(const char *raw_req) {
   buf[line_len] = '\0';
 
   const char *result = NULL;
-  char *token = strtok(buf, ",");
+  const char *token = strtok(buf, ",");
 
   while (token != NULL) {
     while (*token != '\0' && isspace((unsigned char)*token)) {

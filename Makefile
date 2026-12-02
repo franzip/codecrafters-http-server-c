@@ -5,6 +5,7 @@ LDFLAGS ?= -pthread
 SRCS := $(wildcard src/*.c)
 OBJS := $(SRCS:.c=.o)
 
+LDLIBS += -lz
 BIN_DIR := build
 SERVER := $(BIN_DIR)/server
 LEAK_BIN := $(BIN_DIR)/server-leak
@@ -17,7 +18,7 @@ $(BIN_DIR):
 	@mkdir -p $(BIN_DIR)
 
 $(SERVER): $(OBJS) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 %.o: %.c
 	$(CC) $(CFLAGS) $(LDFLAGS) -c $< -o $@
