@@ -18,18 +18,18 @@
 #define ECHO_URI "/echo"
 #define USER_AGENT_URI "/user-agent"
 #define FILES_URI "/files/"
-#define RESPONSE_BAD_REQUEST "HTTP/1.1 400 Bad Request\r\n\r\n"
-#define RESPONSE_PAYLOAD_TOO_LARGE "HTTP/1.1 413 Payload Too Large\r\n\r\n"
-#define RESPONSE_EMPTY_OK "HTTP/1.1 200 OK\r\n\r\n"
-#define RESPONSE_CREATED_OK "HTTP/1.1 201 Created\r\n\r\n"
-#define RESPONSE_TEXT_OK_COMPRESSED                                            \
+#define HTTP_BAD_REQUEST "HTTP/1.1 400 Bad Request\r\n\r\n"
+#define HTTP_PAYLOAD_TOO_LARGE "HTTP/1.1 413 Payload Too Large\r\n\r\n"
+#define HTTP_OK_EMPTY "HTTP/1.1 200 OK\r\n\r\n"
+#define HTTP_CREATED "HTTP/1.1 201 Created\r\n\r\n"
+#define HTTP_OK_COMPRESSED                                                     \
   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Encoding: "                  \
   "gzip\r\nContent-Length: "                                                   \
   "%zu\r\n\r\n%s"
-#define RESPONSE_TEXT_OK                                                       \
+#define HTTP_OK                                                                \
   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: "                    \
   "%zu\r\n\r\n%s"
-#define RESPONSE_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
+#define HTTP_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
 
 typedef struct server_opts {
   char *file_path;
@@ -108,8 +108,7 @@ server_opts *get_server_opts(int argc, char **argv) {
 char *make_response(const char *body, const char *content_type,
                     const char *compression) {
   size_t content_size = strlen(body);
-  const char *fmt =
-      compression ? RESPONSE_TEXT_OK_COMPRESSED : RESPONSE_TEXT_OK;
+  const char *fmt = compression != NULL ? HTTP_OK_COMPRESSED : HTTP_OK;
 
   int res_size = snprintf(NULL, 0, fmt, content_type, content_size, body) + 1;
 
@@ -125,23 +124,22 @@ char *make_response(const char *body, const char *content_type,
 }
 
 request_body *parse_request_body(const char *raw_req) {
-  const char *content_ptr = strstr(raw_req, "Content-Length");
+  const char *content_ptr = strstr(raw_req, "Content-Length:");
 
-  size_t start = 0;
-
-  while (!isspace(content_ptr[start])) {
-    start++;
+  if (content_ptr == NULL) {
+    return NULL;
   }
 
-  while (isspace(content_ptr[start])) {
-    start++;
+  content_ptr += strlen("Content-Length:");
+
+  while (*content_ptr == ' ' || *content_ptr == '\t') {
+    content_ptr++;
   }
 
-  size_t end = start;
-
-  // this should be a number
-  while (!isspace(content_ptr[end])) {
-    if (!isdigit(content_ptr[end])) {
+  size_t end = 0;
+  while (content_ptr[end] != '\0' &&
+         !isspace((unsigned char)content_ptr[end])) {
+    if (!isdigit((unsigned char)content_ptr[end])) {
       return NULL;
     }
     end++;
@@ -149,7 +147,7 @@ request_body *parse_request_body(const char *raw_req) {
 
   char *end_ptr = NULL;
 
-  long parsed_size = strtol(content_ptr + start, &end_ptr, 10);
+  long parsed_size = strtol(content_ptr, &end_ptr, 10);
 
   char *body_start = strstr(raw_req, "\r\n\r\n");
 
@@ -179,61 +177,68 @@ request_body *parse_request_body(const char *raw_req) {
 }
 
 char *parse_encoding(const char *raw_req) {
-  char *encoding_header = strstr(raw_req, "Accept-Encoding");
+  char *encoding_ptr = strstr(raw_req, "Accept-Encoding:");
 
-  if (encoding_header == NULL) {
+  if (encoding_ptr == NULL) {
     return NULL;
+  }
+
+  encoding_ptr += strlen("Accept-Encoding:");
+
+  while (*encoding_ptr == ' ' || *encoding_ptr == '\t') {
+    encoding_ptr++;
   }
 
   size_t start = 0;
 
-  while (!isspace(encoding_header[start])) {
+  while (encoding_ptr[start] != '\0' && encoding_ptr[start] != ',' &&
+         encoding_ptr[start] != '\r' && encoding_ptr[start] != '\n') {
     start++;
   }
 
-  while (isspace(encoding_header[start])) {
-    start++;
-  }
+  size_t end = 0;
 
-  size_t end = start;
-
-  while (!isspace(encoding_header[end])) {
+  while (encoding_ptr[end] != '\0' && encoding_ptr[end] != '\r' &&
+         encoding_ptr[end] != '\n') {
     end++;
   }
 
-  if (encoding_header[end - 1] == ',') {
-    char *encoding = strtok(encoding_header + start, ",");
-
-    while (encoding != NULL) {
-      while (*encoding == ' ' || *encoding == '\t') {
-        encoding++;
-      }
-
-      if (strcmp(encoding, "gzip") == 0) {
-        break;
-      }
-
-      encoding = strtok(NULL, ",");
-    }
-
-    if (encoding == NULL || strcmp(encoding, "gzip") != 0) {
-      return NULL;
-    }
-
-    return encoding;
+  if (start == end && strncmp(encoding_ptr, "gzip", 4) == 0) {
+    return "gzip";
   }
 
-  char *encoding = malloc(end - start + 1);
+  char *formats = malloc(end - start + 1);
 
-  if (encoding == NULL) {
+  if (formats == NULL) {
     printf("Malloc failed: %s \n", strerror(errno));
     return NULL;
   }
 
-  memcpy(encoding, encoding_header + start, end - start);
-  encoding[end - start] = '\0';
+  memcpy(formats, encoding_ptr, end);
 
-  return encoding;
+  formats[end - start] = '\0';
+
+  formats = strtok(formats, ",");
+
+  if (formats == NULL) {
+    printf("Malloc failed: %s \n", strerror(errno));
+    return NULL;
+  }
+
+  while (formats != NULL) {
+    int i = 0;
+    while (isspace(formats[i])) {
+      i++;
+    }
+    if (strcmp(formats + i, "gzip") == 0) {
+      free(formats);
+      return "gzip";
+    }
+    formats = strtok(NULL, ",");
+  }
+
+  free(formats);
+  return NULL;
 }
 
 request_params *parse_request_params(const char *raw_req) {
@@ -284,7 +289,6 @@ request_params *parse_request_params(const char *raw_req) {
 
   if (req == NULL) {
     free(method);
-    free(encoding);
     free(url);
     printf("Malloc failed: %s \n", strerror(errno));
     return NULL;
@@ -318,12 +322,12 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
   if (url == NULL) {
     free(req_params);
-    return strdup(RESPONSE_NOT_FOUND);
+    return strdup(HTTP_NOT_FOUND);
   }
 
   if (strcmp(url, ROOT_URI) == 0) {
     free(req_params);
-    return strdup(RESPONSE_EMPTY_OK);
+    return strdup(HTTP_OK_EMPTY);
   }
 
   size_t prefix_len = strlen(ECHO_URI);
@@ -339,7 +343,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
     if (echoed == NULL) {
 
-      return strdup(RESPONSE_EMPTY_OK);
+      return strdup(HTTP_OK_EMPTY);
     }
 
     char *response = make_response(echoed, "text/plain", compression);
@@ -389,7 +393,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
       if (fp == NULL) {
         free(req_params);
-        return strdup(RESPONSE_NOT_FOUND);
+        return strdup(HTTP_NOT_FOUND);
       }
 
       fseek(fp, 0, SEEK_END);
@@ -423,7 +427,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
 
       if (req_body == NULL) {
         free(req_params);
-        return strdup(RESPONSE_BAD_REQUEST);
+        return strdup(HTTP_BAD_REQUEST);
       }
 
       const char *body = req_body->body;
@@ -433,7 +437,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
       if (fp == NULL) {
         free(req_body);
         free(req_params);
-        return strdup(RESPONSE_BAD_REQUEST);
+        return strdup(HTTP_BAD_REQUEST);
       }
 
       fprintf(fp, "%s", body);
@@ -441,15 +445,15 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
       free(req_params);
       free(req_body);
 
-      return strdup(RESPONSE_CREATED_OK);
+      return strdup(HTTP_CREATED);
     } else {
       free(req_params);
-      return strdup(RESPONSE_NOT_FOUND);
+      return strdup(HTTP_NOT_FOUND);
     }
   }
   free(req_params);
 
-  return strdup(RESPONSE_NOT_FOUND);
+  return strdup(HTTP_NOT_FOUND);
 }
 
 void *handle_request(void *arg) {
