@@ -195,23 +195,43 @@ char *parse_encoding(const char *raw_req) {
     start++;
   }
 
-  char *encoding = strtok(encoding_header + start, ",");
+  size_t end = start;
 
-  while (encoding != NULL) {
-    while (*encoding == ' ' || *encoding == '\t') {
-      encoding++;
-    }
-
-    if (strcmp(encoding, "gzip") == 0) {
-      break;
-    }
-
-    encoding = strtok(NULL, ",");
+  while (!isspace(encoding_header[end])) {
+    end++;
   }
 
-  if (encoding == NULL || strcmp(encoding, "gzip") != 0) {
+  if (encoding_header[end - 1] == ',') {
+    char *encoding = strtok(encoding_header + start, ",");
+
+    while (encoding != NULL) {
+      while (*encoding == ' ' || *encoding == '\t') {
+        encoding++;
+      }
+
+      if (strcmp(encoding, "gzip") == 0) {
+        break;
+      }
+
+      encoding = strtok(NULL, ",");
+    }
+
+    if (encoding == NULL || strcmp(encoding, "gzip") != 0) {
+      return NULL;
+    }
+
+    return encoding;
+  }
+
+  char *encoding = malloc(end - start + 1);
+
+  if (encoding == NULL) {
+    printf("Malloc failed: %s \n", strerror(errno));
     return NULL;
   }
+
+  memcpy(encoding, encoding_header + start, end - start);
+  encoding[end - start] = '\0';
 
   return encoding;
 }
@@ -264,6 +284,7 @@ request_params *parse_request_params(const char *raw_req) {
 
   if (req == NULL) {
     free(method);
+    free(encoding);
     free(url);
     printf("Malloc failed: %s \n", strerror(errno));
     return NULL;
