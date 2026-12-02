@@ -177,68 +177,58 @@ request_body *parse_request_body(const char *raw_req) {
 }
 
 char *parse_encoding(const char *raw_req) {
-  char *encoding_ptr = strstr(raw_req, "Accept-Encoding:");
+  if (raw_req == NULL) {
+    return NULL;
+  }
 
+  char *encoding_ptr = strstr(raw_req, "Accept-Encoding:");
   if (encoding_ptr == NULL) {
     return NULL;
   }
 
   encoding_ptr += strlen("Accept-Encoding:");
-
   while (*encoding_ptr == ' ' || *encoding_ptr == '\t') {
     encoding_ptr++;
   }
 
-  size_t start = 0;
-
-  while (encoding_ptr[start] != '\0' && encoding_ptr[start] != ',' &&
-         encoding_ptr[start] != '\r' && encoding_ptr[start] != '\n') {
-    start++;
+  size_t line_len = 0;
+  while (encoding_ptr[line_len] != '\0' && encoding_ptr[line_len] != '\r' &&
+         encoding_ptr[line_len] != '\n') {
+    line_len++;
   }
 
-  size_t end = 0;
-
-  while (encoding_ptr[end] != '\0' && encoding_ptr[end] != '\r' &&
-         encoding_ptr[end] != '\n') {
-    end++;
-  }
-
-  if (start == end && strncmp(encoding_ptr, "gzip", 4) == 0) {
-    return "gzip";
-  }
-
-  char *formats = malloc(end - start + 1);
-
-  if (formats == NULL) {
-    printf("Malloc failed: %s \n", strerror(errno));
+  char *buf = malloc(line_len + 1);
+  if (buf == NULL) {
+    printf("Malloc failed: %s\n", strerror(errno));
     return NULL;
   }
 
-  memcpy(formats, encoding_ptr, end);
+  memcpy(buf, encoding_ptr, line_len);
+  buf[line_len] = '\0';
 
-  formats[end - start] = '\0';
+  const char *result = NULL;
+  char *token = strtok(buf, ",");
 
-  formats = strtok(formats, ",");
+  while (token != NULL) {
+    while (*token != '\0' && isspace((unsigned char)*token)) {
+      token++;
+    }
 
-  if (formats == NULL) {
-    printf("Malloc failed: %s \n", strerror(errno));
-    return NULL;
+    size_t len = strlen(token);
+    while (len > 0 && isspace((unsigned char)token[len - 1])) {
+      len--;
+    }
+
+    if (len == 4 && strncmp(token, "gzip", 4) == 0) {
+      result = "gzip";
+      break;
+    }
+
+    token = strtok(NULL, ",");
   }
 
-  while (formats != NULL) {
-    int i = 0;
-    while (isspace(formats[i])) {
-      i++;
-    }
-    if (strcmp(formats + i, "gzip") == 0) {
-      free(formats);
-      return "gzip";
-    }
-    formats = strtok(NULL, ",");
-  }
-
-  free(formats);
-  return NULL;
+  free(buf);
+  return (char *)result;
 }
 
 request_params *parse_request_params(const char *raw_req) {
