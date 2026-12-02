@@ -26,10 +26,10 @@
 #define HTTP_OK_COMPRESSED                                                     \
   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Encoding: "                  \
   "gzip\r\nContent-Length: "                                                   \
-  "%zu\r\n\r\n%s"
+  "%zu\r\n\r\n"
 #define HTTP_OK                                                                \
   "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: "                    \
-  "%zu\r\n\r\n%s"
+  "%zu\r\n\r\n"
 #define HTTP_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
 
 typedef struct server_opts {
@@ -107,42 +107,75 @@ server_opts *get_server_opts(int argc, char **argv) {
 }
 
 char *make_response(const char *in_body, const char *content_type,
-                    const char *compression) {
+                    const char *compression, size_t *out_len) {
   char should_compress =
       compression != NULL && strcmp(compression, "gzip") == 0;
   const char *fmt = should_compress ? HTTP_OK_COMPRESSED : HTTP_OK;
 
   size_t content_size = strlen(in_body);
-  const char *body = in_body;
+  unsigned char *buf = NULL;
 
   if (should_compress) {
-    char *compressed = malloc(content_size);
     z_stream defstream;
     defstream.zalloc = Z_NULL;
     defstream.zfree = Z_NULL;
     defstream.opaque = Z_NULL;
-    defstream.avail_in = (uInt)content_size + 1;
+
+    if (deflateInit2(&defstream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK) {
+      return NULL;
+    }
+
+    size_t bound = (size_t)deflateBound(&defstream, (uLong)content_size) + 32;
+    buf = malloc(bound);
+
+    if (!buf) {
+      deflateEnd(&defstream);
+      return NULL;
+    }
+
     defstream.next_in = (Bytef *)in_body;
-    defstream.avail_out = (uInt)sizeof(compressed);
-    defstream.next_out = (Bytef *)compressed;
+    defstream.avail_in = (uInt)content_size;
+    defstream.next_out = buf;
+    defstream.avail_out = (uInt)bound;
 
-    deflateInit(&defstream, Z_BEST_COMPRESSION);
-    deflate(&defstream, Z_FINISH);
+    int ret = deflate(&defstream, Z_FINISH);
+    if (ret != Z_STREAM_END) {
+      free(buf);
+      deflateEnd(&defstream);
+      return NULL;
+    }
+
+    content_size = defstream.total_out;
     deflateEnd(&defstream);
-
-    content_size = sizeof(compressed);
-    body = compressed;
   }
 
-  int res_size = snprintf(NULL, 0, fmt, content_type, content_size, body) + 1;
+  int hdr_len = snprintf(NULL, 0, fmt, content_type, content_size);
 
-  char *response = malloc((size_t)res_size);
-
-  if (response == NULL) {
+  if (hdr_len < 0) {
     return NULL;
   }
 
-  snprintf(response, (size_t)res_size, fmt, content_type, content_size, body);
+  size_t hdr_bytes = (size_t)hdr_len;
+  size_t total_bytes = hdr_bytes + content_size;
+
+  char *response = malloc(total_bytes + 1);
+  if (response == NULL) {
+    free(buf);
+    return NULL;
+  }
+
+  snprintf(response, hdr_bytes + 1, fmt, content_type, content_size);
+
+  if (should_compress) {
+    memcpy(response + hdr_bytes, buf, content_size);
+    free(buf);
+  } else {
+    memcpy(response + hdr_bytes, in_body, content_size);
+  }
+
+  response[total_bytes] = '\0';
+  *out_len = total_bytes;
 
   return response;
 }
@@ -315,7 +348,8 @@ request_params *parse_request_params(const char *raw_req) {
   return req;
 }
 
-char *build_response(char *raw_req, const server_opts *srv_opts) {
+char *build_response(char *raw_req, const server_opts *srv_opts,
+                     size_t *out_len) {
   const int file_srv_mounted = srv_opts->file_srv_mounted;
   const char *mount_path = srv_opts->file_path;
 
@@ -360,7 +394,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
       return strdup(HTTP_OK_EMPTY);
     }
 
-    char *response = make_response(echoed, "text/plain", compression);
+    char *response = make_response(echoed, "text/plain", compression, out_len);
 
     return response;
   }
@@ -378,7 +412,8 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
     size_t clen = strlen(user_agent);
     user_agent[clen] = '\0';
 
-    char *response = make_response(user_agent, "text/plain", compression);
+    char *response =
+        make_response(user_agent, "text/plain", compression, out_len);
 
     free(req_params);
 
@@ -430,7 +465,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts) {
       fread(data, 1, len, fp);
 
       char *response =
-          make_response(data, "application/octet-stream", compression);
+          make_response(data, "application/octet-stream", compression, out_len);
 
       fclose(fp);
       free(req_params);
@@ -487,14 +522,15 @@ void *handle_request(void *arg) {
     return NULL;
   }
 
-  char *response = build_response(request, srv_opts);
+  size_t response_len = 0;
+  char *response = build_response(request, srv_opts, &response_len);
 
   if (response == NULL) {
     printf("Response failed: %s \n", strerror(errno));
     return NULL;
   }
 
-  send(client_fd, response, strlen(response), 0);
+  send(client_fd, response, response_len, 0);
   close(client_fd);
   free(client_fd_ptr);
   free(response);
