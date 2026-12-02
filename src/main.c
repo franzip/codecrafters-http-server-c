@@ -59,6 +59,16 @@ void cleanup_res(request_ctx *req) {
   free(req);
 }
 
+static char *http_literal(const char *literal, size_t *out_len) {
+  char *resp = strdup(literal);
+  if (resp == NULL) {
+    *out_len = 0;
+    return NULL;
+  }
+  *out_len = strlen(resp);
+  return resp;
+}
+
 server_opts *get_server_opts(int argc, char **argv) {
   server_opts *opts = malloc(sizeof(*opts));
 
@@ -370,12 +380,12 @@ char *build_response(char *raw_req, const server_opts *srv_opts,
 
   if (url == NULL) {
     free(req_params);
-    return strdup(HTTP_NOT_FOUND);
+    return http_literal(HTTP_NOT_FOUND, out_len);
   }
 
   if (strcmp(url, ROOT_URI) == 0) {
     free(req_params);
-    return strdup(HTTP_OK_EMPTY);
+    return http_literal(HTTP_OK_EMPTY, out_len);
   }
 
   size_t prefix_len = strlen(ECHO_URI);
@@ -390,8 +400,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts,
     const char *echoed = strtok(NULL, DELIMITER);
 
     if (echoed == NULL) {
-
-      return strdup(HTTP_OK_EMPTY);
+      return http_literal(HTTP_OK_EMPTY, out_len);
     }
 
     char *response = make_response(echoed, "text/plain", compression, out_len);
@@ -437,12 +446,11 @@ char *build_response(char *raw_req, const server_opts *srv_opts,
     snprintf(file_path, needed, "%s%s", mount_path, filename);
 
     if (strcmp(method, "GET") == 0) {
-
       FILE *fp = fopen(file_path, "r");
 
       if (fp == NULL) {
         free(req_params);
-        return strdup(HTTP_NOT_FOUND);
+        return http_literal(HTTP_NOT_FOUND, out_len);
       }
 
       fseek(fp, 0, SEEK_END);
@@ -469,6 +477,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts,
 
       fclose(fp);
       free(req_params);
+      free(data);
 
       return response;
     } else if (strcmp(method, "POST") == 0) {
@@ -476,7 +485,7 @@ char *build_response(char *raw_req, const server_opts *srv_opts,
 
       if (req_body == NULL) {
         free(req_params);
-        return strdup(HTTP_BAD_REQUEST);
+        return http_literal(HTTP_BAD_REQUEST, out_len);
       }
 
       const char *body = req_body->body;
@@ -486,23 +495,23 @@ char *build_response(char *raw_req, const server_opts *srv_opts,
       if (fp == NULL) {
         free(req_body);
         free(req_params);
-        return strdup(HTTP_BAD_REQUEST);
+        return http_literal(HTTP_BAD_REQUEST, out_len);
       }
 
-      fprintf(fp, "%s", body);
+      fwrite(body, 1, req_body->length, fp);
       fclose(fp);
       free(req_params);
       free(req_body);
 
-      return strdup(HTTP_CREATED);
+      return http_literal(HTTP_CREATED, out_len);
     } else {
       free(req_params);
-      return strdup(HTTP_NOT_FOUND);
+      return http_literal(HTTP_NOT_FOUND, out_len);
     }
   }
   free(req_params);
 
-  return strdup(HTTP_NOT_FOUND);
+  return http_literal(HTTP_NOT_FOUND, out_len);
 }
 
 void *handle_request(void *arg) {
@@ -514,13 +523,13 @@ void *handle_request(void *arg) {
   char request[1024];
 
   ssize_t bytes_read = recv(client_fd, request, sizeof(request) - 1, 0);
-  request[1023] = '\0';
-
-  if (bytes_read < 0) {
+  if (bytes_read <= 0) {
+    close(client_fd);
     free(client_fd_ptr);
     printf("Read failed");
     return NULL;
   }
+  request[bytes_read] = '\0';
 
   size_t response_len = 0;
   char *response = build_response(request, srv_opts, &response_len);
