@@ -307,7 +307,7 @@ request_body *parse_buffered_request_body(char *buf_req, size_t len,
     return NULL;
   }
 
-  result->length = parsed_size;
+  result->length = (size_t)parsed_size;
 
   size_t body_offset = header_end + 4;
 
@@ -381,7 +381,7 @@ char *parse_encoding(char *req_buf, size_t req_len, size_t header_end) {
     }
 
     if (len == 4 && strncmp(token, "gzip", 4) == 0) {
-      result = "gzip";
+      result = strdup("gzip");
       break;
     }
 
@@ -430,8 +430,7 @@ char *parse_user_agent(char *req_buf, size_t header_end) {
   return header;
 }
 
-request_params *parse_buffered_request_params(const char *req_buf,
-                                              size_t req_len,
+request_params *parse_buffered_request_params(char *req_buf, size_t req_len,
                                               size_t header_end) {
   size_t i = 0;
 
@@ -638,7 +637,7 @@ response *handle_request(const request_body *req_body,
 }
 
 void *handle_connection(void *arg) {
-  const connection_ctx *conn_ctx = (connection_ctx *)arg;
+  connection_ctx *conn_ctx = (connection_ctx *)arg;
   const server_opts *srv_opts = conn_ctx->opts;
   int *client_fd_ptr = conn_ctx->client_fd;
   int client_fd = *client_fd_ptr;
@@ -647,7 +646,7 @@ void *handle_connection(void *arg) {
   response *res = NULL;
 
   ssize_t cap = RECV_CHUNK_SIZE;
-  char *buf = malloc(cap);
+  char *buf = malloc((size_t)cap);
 
   if (buf == NULL) {
     close(client_fd);
