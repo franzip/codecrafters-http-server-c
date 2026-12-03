@@ -12,15 +12,15 @@
 
 #define MB(x) ((x) << 20)
 
-#define DEL_ASCII 47
-#define MAX_BODY_SIZE MB(1)
+#define FWD_SLASH_ASCII 47
+#define RECV_CHUNK_SIZE 4096
+#define MAX_REQUEST_SIZE MB(2)
 #define DELIMITER "/"
 #define ROOT_URI "/"
 #define ECHO_URI "/echo"
 #define USER_AGENT_URI "/user-agent"
 #define FILES_URI "/files/"
 #define HTTP_BAD_REQUEST "HTTP/1.1 400 Bad Request\r\n\r\n"
-#define HTTP_PAYLOAD_TOO_LARGE "HTTP/1.1 413 Payload Too Large\r\n\r\n"
 #define HTTP_OK_EMPTY "HTTP/1.1 200 OK\r\n\r\n"
 #define HTTP_CREATED "HTTP/1.1 201 Created\r\n\r\n"
 #define HTTP_OK_COMPRESSED                                                     \
@@ -37,36 +37,96 @@ typedef struct server_opts {
   unsigned int file_srv_mounted : 1;
 } server_opts;
 
+typedef struct response {
+  char *content;
+  size_t size;
+} response;
+
 typedef struct request_params {
   char *url;
   char *method;
   char *compression;
+  char *user_agent;
 } request_params;
 
 typedef struct request_body {
   size_t length;
   char *body;
+  unsigned int partial : 1;
 } request_body;
 
-typedef struct request_ctx {
+typedef struct connection_ctx {
   server_opts *opts;
   int *client_fd;
-} request_ctx;
+} connection_ctx;
 
-void cleanup_res(request_ctx *req) {
-  free(req->client_fd);
-  free(req->opts);
-  free(req);
+void clean_response(response *res) {
+  free(res->content);
+  free(res);
 }
 
-static char *http_literal(const char *literal, size_t *out_len) {
-  char *resp = strdup(literal);
+void clean_req_param(request_params *req_params) {
+  free(req_params->compression);
+  free(req_params->method);
+  free(req_params->url);
+  free(req_params->user_agent);
+  free(req_params);
+}
+
+void clean_req_body(request_body *req_body) {
+  free(req_body->body);
+  free(req_body);
+}
+
+// Returns starting index of "\r\n\r\n" in buf[0 .. len), or -1 if not found.
+ssize_t find_header_end(const char *buf, size_t len) {
+  if (len < 4) {
+    return -1;
+  }
+  for (size_t i = 0; i <= len - 4; i++) {
+    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' &&
+        buf[i + 3] == '\n') {
+      return (ssize_t)i;
+    }
+  }
+  return -1;
+}
+
+char match_root_endpoint(const char *url) { return strcmp(url, ROOT_URI) == 0; }
+char match_echo_endpoint(const char *url) {
+  size_t prefix_len = strlen(ECHO_URI);
+  if (strncmp(url, ECHO_URI, prefix_len) != 0) {
+    return 0;
+  }
+
+  unsigned char next = (unsigned char)url[prefix_len];
+  return (next != '\0' && isspace(next)) || next == FWD_SLASH_ASCII;
+}
+
+char match_user_agent_endpoint(const char *url) {
+  return strcmp(url, USER_AGENT_URI) == 0;
+}
+
+char match_file_srv_endpoint(const char *url, unsigned int file_srv_mounted) {
+  return strncmp(url, FILES_URI, strlen(FILES_URI)) == 0 && file_srv_mounted;
+}
+
+response *http_literal(const char *resp_literal) {
+  char *resp = strdup(resp_literal);
   if (resp == NULL) {
-    *out_len = 0;
     return NULL;
   }
-  *out_len = strlen(resp);
-  return resp;
+
+  response *res = malloc(sizeof(*res));
+
+  if (res == NULL) {
+    free(resp);
+    return NULL;
+  }
+
+  res->content = resp;
+  res->size = strlen(resp);
+  return res;
 }
 
 server_opts *get_server_opts(int argc, char **argv) {
@@ -89,7 +149,7 @@ server_opts *get_server_opts(int argc, char **argv) {
       path = malloc(len + 2);
 
       if (path == NULL) {
-        printf("Malloc failed: %s \n", strerror(errno));
+        fprintf(stderr, "Malloc failed\n");
         free(opts);
         return NULL;
       }
@@ -102,7 +162,7 @@ server_opts *get_server_opts(int argc, char **argv) {
 
       if (path == NULL) {
         free(opts);
-        printf("Malloc failed: %s \n", strerror(errno));
+        fprintf(stderr, "Malloc failed\n");
         return NULL;
       }
 
@@ -116,8 +176,9 @@ server_opts *get_server_opts(int argc, char **argv) {
   return opts;
 }
 
-char *make_response(const char *in_body, const char *content_type,
-                    const char *compression, size_t *out_len) {
+response *make_response(const char *in_body, const char *content_type,
+                        const char *compression) {
+  response *res = malloc(sizeof(*res));
   char should_compress =
       compression != NULL && strcmp(compression, "gzip") == 0;
   const char *fmt = should_compress ? HTTP_OK_COMPRESSED : HTTP_OK;
@@ -133,14 +194,16 @@ char *make_response(const char *in_body, const char *content_type,
 
     if (deflateInit2(&defstream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
                      Z_DEFAULT_STRATEGY) != Z_OK) {
+      free(res);
       return NULL;
     }
 
     size_t bound = (size_t)deflateBound(&defstream, (uLong)content_size) + 32;
     buf = malloc(bound);
 
-    if (!buf) {
+    if (buf == NULL) {
       deflateEnd(&defstream);
+      free(res);
       return NULL;
     }
 
@@ -152,6 +215,7 @@ char *make_response(const char *in_body, const char *content_type,
     int ret = deflate(&defstream, Z_FINISH);
     if (ret != Z_STREAM_END) {
       free(buf);
+      free(res);
       deflateEnd(&defstream);
       return NULL;
     }
@@ -163,6 +227,7 @@ char *make_response(const char *in_body, const char *content_type,
   int hdr_len = snprintf(NULL, 0, fmt, content_type, content_size);
 
   if (hdr_len < 0) {
+    free(res);
     return NULL;
   }
 
@@ -170,8 +235,10 @@ char *make_response(const char *in_body, const char *content_type,
   size_t total_bytes = hdr_bytes + content_size;
 
   char *response = malloc(total_bytes + 1);
+
   if (response == NULL) {
     free(buf);
+    free(res);
     return NULL;
   }
 
@@ -185,16 +252,33 @@ char *make_response(const char *in_body, const char *content_type,
   }
 
   response[total_bytes] = '\0';
-  *out_len = total_bytes;
+  res->content = response;
+  res->size = total_bytes;
 
-  return response;
+  return res;
 }
 
-request_body *parse_request_body(const char *raw_req) {
-  const char *content_ptr = strstr(raw_req, "Content-Length:");
+request_body *parse_buffered_request_body(char *buf_req, size_t len,
+                                          size_t header_end) {
+  request_body *result = malloc(sizeof(*result));
+  if (result == NULL) {
+    fprintf(stderr, "Malloc failed\n");
+    return NULL;
+  }
+
+  result->length = 0;
+  result->partial = 0;
+  result->body = NULL;
+
+  char saved = buf_req[header_end];
+  buf_req[header_end] = '\0';
+
+  char *content_ptr = strstr(buf_req, "Content-Length:");
+
+  buf_req[header_end] = saved;
 
   if (content_ptr == NULL) {
-    return NULL;
+    return result;
   }
 
   content_ptr += strlen("Content-Length:");
@@ -204,9 +288,11 @@ request_body *parse_request_body(const char *raw_req) {
   }
 
   size_t end = 0;
+
   while (content_ptr[end] != '\0' &&
          !isspace((unsigned char)content_ptr[end])) {
     if (!isdigit((unsigned char)content_ptr[end])) {
+      free(result);
       return NULL;
     }
     end++;
@@ -216,39 +302,46 @@ request_body *parse_request_body(const char *raw_req) {
 
   long parsed_size = strtol(content_ptr, &end_ptr, 10);
 
-  char *body_start = strstr(raw_req, "\r\n\r\n");
-
-  if (body_start == NULL) {
+  if (parsed_size < 0) {
+    free(result);
     return NULL;
   }
 
-  body_start += 4;
+  result->length = parsed_size;
 
-  size_t body_size = strlen(body_start);
+  size_t body_offset = header_end + 4;
 
-  if (body_size != (size_t)parsed_size) {
-    return NULL;
+  if (body_offset + (size_t)parsed_size > len) {
+    result->partial = 1;
+    return result;
   }
 
-  request_body *req = malloc(sizeof(*req));
-
-  if (req == NULL) {
-    printf("Malloc failed: %s \n", strerror(errno));
-    return NULL;
+  if (parsed_size > 0) {
+    char *req_body = malloc((size_t)parsed_size);
+    if (req_body == NULL) {
+      free(result);
+      return NULL;
+    }
+    memcpy(req_body, buf_req + body_offset, (size_t)parsed_size);
+    result->body = req_body;
+  } else {
+    result->body = NULL;
   }
 
-  req->body = body_start;
-  req->length = (size_t)parsed_size;
-
-  return req;
+  return result;
 }
 
-char *parse_encoding(const char *raw_req) {
-  if (raw_req == NULL) {
+char *parse_encoding(char *req_buf, size_t req_len, size_t header_end) {
+  if (req_buf == NULL) {
     return NULL;
   }
 
-  char *encoding_ptr = strstr(raw_req, "Accept-Encoding:");
+  char saved = req_buf[header_end];
+  req_buf[header_end] = '\0';
+
+  char *encoding_ptr = strstr(req_buf, "Accept-Encoding:");
+
+  req_buf[header_end] = saved;
   if (encoding_ptr == NULL) {
     return NULL;
   }
@@ -258,15 +351,16 @@ char *parse_encoding(const char *raw_req) {
     encoding_ptr++;
   }
 
+  size_t rem_len = (size_t)((req_buf + req_len) - encoding_ptr);
   size_t line_len = 0;
-  while (encoding_ptr[line_len] != '\0' && encoding_ptr[line_len] != '\r' &&
-         encoding_ptr[line_len] != '\n') {
+  while (line_len < rem_len && encoding_ptr[line_len] != '\0' &&
+         encoding_ptr[line_len] != '\r' && encoding_ptr[line_len] != '\n') {
     line_len++;
   }
 
   char *buf = malloc(line_len + 1);
   if (buf == NULL) {
-    printf("Malloc failed: %s\n", strerror(errno));
+    fprintf(stderr, "Malloc failed\n");
     return NULL;
   }
 
@@ -298,32 +392,81 @@ char *parse_encoding(const char *raw_req) {
   return (char *)result;
 }
 
-request_params *parse_request_params(const char *raw_req) {
+char *parse_user_agent(char *req_buf, size_t header_end) {
+  if (req_buf == NULL || header_end == 0) {
+    return NULL;
+  }
+
+  char saved = req_buf[header_end];
+  req_buf[header_end] = '\0';
+  char *headers = strstr(req_buf, "User-Agent:");
+  req_buf[header_end] = saved;
+
+  if (headers == NULL) {
+    return NULL;
+  }
+
+  const char *ptr = headers + strlen("User-Agent:");
+  const char *limit = req_buf + header_end;
+
+  while (ptr < limit && (*ptr == ' ' || *ptr == '\t')) {
+    ptr++;
+  }
+
+  const char *end = ptr;
+
+  while (end < limit && *end != '\r' && *end != '\n') {
+    end++;
+  }
+
+  size_t len = (size_t)(end - ptr);
+  char *header = malloc(len + 1);
+  if (header == NULL) {
+    return NULL;
+  }
+
+  memcpy(header, ptr, len);
+  header[len] = '\0';
+  return header;
+}
+
+request_params *parse_buffered_request_params(const char *req_buf,
+                                              size_t req_len,
+                                              size_t header_end) {
   size_t i = 0;
 
-  while (!isspace(raw_req[i])) {
+  while (i < req_len && !isspace((unsigned char)req_buf[i])) {
     i++;
+  }
+
+  if (i == 0 || i == req_len) {
+    return NULL;
   }
 
   char *method = malloc(i + 1);
 
   if (method == NULL) {
-    printf("Malloc failed: %s \n", strerror(errno));
+    fprintf(stderr, "Malloc failed\n");
     return NULL;
   }
 
-  memcpy(method, raw_req, i);
+  memcpy(method, req_buf, i);
 
   method[i] = '\0';
 
-  while (isspace(raw_req[i])) {
+  while (i < req_len && isspace((unsigned char)req_buf[i])) {
     i++;
   }
 
   size_t start = i;
 
-  while (!isspace(raw_req[i])) {
+  while (i < req_len && !isspace((unsigned char)req_buf[i])) {
     i++;
+  }
+
+  if (i == start || i == req_len) {
+    free(method);
+    return NULL;
   }
 
   size_t end = i;
@@ -332,129 +475,117 @@ request_params *parse_request_params(const char *raw_req) {
 
   if (url == NULL) {
     free(method);
-    printf("Malloc failed: %s \n", strerror(errno));
+    fprintf(stderr, "Malloc failed\n");
     return NULL;
   }
 
-  memcpy(url, raw_req + start, end - start);
+  memcpy(url, req_buf + start, end - start);
 
   url[end - start] = '\0';
 
-  char *encoding = parse_encoding(raw_req);
+  char *encoding = parse_encoding(req_buf, req_len, header_end);
+
+  char *user_agent = parse_user_agent(req_buf, header_end);
 
   request_params *req = malloc(sizeof(*req));
 
   if (req == NULL) {
     free(method);
     free(url);
-    printf("Malloc failed: %s \n", strerror(errno));
+    free(user_agent);
+    fprintf(stderr, "Malloc failed\n");
     return NULL;
   }
 
   req->method = method;
   req->url = url;
   req->compression = encoding;
+  req->user_agent = user_agent;
 
   return req;
 }
 
-char *build_response(char *raw_req, const server_opts *srv_opts,
-                     size_t *out_len) {
-  const int file_srv_mounted = srv_opts->file_srv_mounted;
-  const char *mount_path = srv_opts->file_path;
-
-  request_params *req_params = parse_request_params(raw_req);
-
-  if (req_params == NULL) {
-    return NULL;
-  }
-
+response *handle_request(const request_body *req_body,
+                         request_params *req_params,
+                         const server_opts *srv_opts) {
   const char *method = req_params->method;
   char *url = req_params->url;
   const char *compression = req_params->compression;
 
   if (method == NULL) {
-    free(req_params);
     return NULL;
   }
 
   if (url == NULL) {
-    free(req_params);
-    return http_literal(HTTP_NOT_FOUND, out_len);
+    return http_literal(HTTP_NOT_FOUND);
   }
 
-  if (strcmp(url, ROOT_URI) == 0) {
-    free(req_params);
-    return http_literal(HTTP_OK_EMPTY, out_len);
+  if (match_root_endpoint(url)) {
+    return http_literal(HTTP_OK_EMPTY);
   }
 
-  size_t prefix_len = strlen(ECHO_URI);
-
-  char next = url[prefix_len];
-
-  if (strncmp(url, ECHO_URI, strlen(ECHO_URI)) == 0 &&
-      (isspace(next) || next == DEL_ASCII)) {
-    free(req_params);
+  if (match_echo_endpoint(url)) {
     (void)strtok(url, DELIMITER);
 
     const char *echoed = strtok(NULL, DELIMITER);
 
     if (echoed == NULL) {
-      return http_literal(HTTP_OK_EMPTY, out_len);
+      return http_literal(HTTP_OK_EMPTY);
     }
 
-    char *response = make_response(echoed, "text/plain", compression, out_len);
-
-    return response;
+    return make_response(echoed, "text/plain", compression);
   }
 
-  if (strcmp(url, USER_AGENT_URI) == 0) {
-    char *headers = strstr(raw_req, "User-Agent");
-    char *user_agent_head = strtok(headers, "\n\r");
-    int i = 0;
-
-    while (!isspace(user_agent_head[i])) {
-      i++;
-    }
-
-    char *user_agent = &user_agent_head[i + 1];
-    size_t clen = strlen(user_agent);
-    user_agent[clen] = '\0';
-
-    char *response =
-        make_response(user_agent, "text/plain", compression, out_len);
-
-    free(req_params);
-
-    return response;
+  if (match_user_agent_endpoint(url)) {
+    const char *user_agent =
+        req_params->user_agent != NULL ? req_params->user_agent : "";
+    return make_response(user_agent, "text/plain", compression);
   }
 
-  if (strncmp(url, FILES_URI, strlen(FILES_URI)) == 0 && file_srv_mounted) {
+  if (match_file_srv_endpoint(url, srv_opts->file_srv_mounted)) {
     (void)strtok(url, DELIMITER);
     const char *filename = strtok(NULL, DELIMITER);
 
+    if (filename == NULL) {
+      return http_literal(HTTP_NOT_FOUND);
+    }
+
+    const char *mount_path = srv_opts->file_path;
+
     size_t needed = strlen(mount_path) + strlen(filename) + 1;
 
-    char *file_path = malloc(needed);
+    char *full_path = malloc(needed);
 
-    if (file_path == NULL) {
-      free(req_params);
-      printf("Malloc failed: %s \n", strerror(errno));
+    if (full_path == NULL) {
+      fprintf(stderr, "Malloc failed\n");
       return NULL;
     }
 
-    snprintf(file_path, needed, "%s%s", mount_path, filename);
+    snprintf(full_path, needed, "%s%s", mount_path, filename);
 
     if (strcmp(method, "GET") == 0) {
-      FILE *fp = fopen(file_path, "r");
+      FILE *fp = fopen(full_path, "r");
 
       if (fp == NULL) {
-        free(req_params);
-        return http_literal(HTTP_NOT_FOUND, out_len);
+        free(full_path);
+
+        return http_literal(HTTP_NOT_FOUND);
       }
 
-      fseek(fp, 0, SEEK_END);
+      if (fseek(fp, 0, SEEK_END) != 0) {
+        free(full_path);
+        fclose(fp);
+        return http_literal(HTTP_NOT_FOUND);
+      }
+
       long fsize = ftell(fp);
+
+      if (fsize < 0) {
+        free(full_path);
+        fclose(fp);
+        return http_literal(HTTP_NOT_FOUND);
+      }
+
       size_t len = (size_t)fsize;
 
       rewind(fp);
@@ -462,88 +593,174 @@ char *build_response(char *raw_req, const server_opts *srv_opts,
       char *data = malloc(len + 1);
 
       if (data == NULL) {
-        free(req_params);
+        free(full_path);
         fclose(fp);
-        printf("Malloc failed: %s \n", strerror(errno));
+        fprintf(stderr, "Malloc failed\n");
         return NULL;
       }
 
-      data[len] = '\0';
+      size_t nread = len > 0 ? fread(data, 1, len, fp) : 0;
+      data[nread] = '\0';
 
-      fread(data, 1, len, fp);
-
-      char *response =
-          make_response(data, "application/octet-stream", compression, out_len);
+      response *res =
+          make_response(data, "application/octet-stream", compression);
 
       fclose(fp);
-      free(req_params);
+      free(full_path);
       free(data);
-
-      return response;
+      return res;
     } else if (strcmp(method, "POST") == 0) {
-      request_body *req_body = parse_request_body(raw_req);
-
       if (req_body == NULL) {
-        free(req_params);
-        return http_literal(HTTP_BAD_REQUEST, out_len);
+        free(full_path);
+        return http_literal(HTTP_BAD_REQUEST);
       }
 
       const char *body = req_body->body;
 
-      FILE *fp = fopen(file_path, "w+");
+      FILE *fp = fopen(full_path, "w+");
 
       if (fp == NULL) {
-        free(req_body);
-        free(req_params);
-        return http_literal(HTTP_BAD_REQUEST, out_len);
+        free(full_path);
+        return http_literal(HTTP_BAD_REQUEST);
       }
 
       fwrite(body, 1, req_body->length, fp);
       fclose(fp);
-      free(req_params);
-      free(req_body);
-
-      return http_literal(HTTP_CREATED, out_len);
+      free(full_path);
+      return http_literal(HTTP_CREATED);
     } else {
-      free(req_params);
-      return http_literal(HTTP_NOT_FOUND, out_len);
+      free(full_path);
+      return http_literal(HTTP_NOT_FOUND);
     }
   }
-  free(req_params);
 
-  return http_literal(HTTP_NOT_FOUND, out_len);
+  return http_literal(HTTP_NOT_FOUND);
 }
 
-void *handle_request(void *arg) {
-  const request_ctx *req_ctx = (request_ctx *)arg;
-  const server_opts *srv_opts = req_ctx->opts;
-  int *client_fd_ptr = req_ctx->client_fd;
+void *handle_connection(void *arg) {
+  const connection_ctx *conn_ctx = (connection_ctx *)arg;
+  const server_opts *srv_opts = conn_ctx->opts;
+  int *client_fd_ptr = conn_ctx->client_fd;
   int client_fd = *client_fd_ptr;
+  request_body *req_body = NULL;
+  request_params *req_params = NULL;
+  response *res = NULL;
 
-  char request[1024];
+  ssize_t cap = RECV_CHUNK_SIZE;
+  char *buf = malloc(cap);
 
-  ssize_t bytes_read = recv(client_fd, request, sizeof(request) - 1, 0);
-  if (bytes_read <= 0) {
+  if (buf == NULL) {
     close(client_fd);
     free(client_fd_ptr);
-    printf("Read failed");
+    free(conn_ctx);
+    fprintf(stderr, "Malloc failed\n");
     return NULL;
   }
-  request[bytes_read] = '\0';
+  ssize_t len = 0;
+  ssize_t free_bytes = cap - len;
+  ssize_t to_read = free_bytes < RECV_CHUNK_SIZE ? free_bytes : RECV_CHUNK_SIZE;
 
-  size_t response_len = 0;
-  char *response = build_response(request, srv_opts, &response_len);
+  while (1) {
+    ssize_t bytes_read = recv(client_fd, buf + len, to_read, 0);
+    if (bytes_read < 0) {
+      printf("Read failed");
+      goto cleanup_connection;
+    }
 
-  if (response == NULL) {
-    printf("Response failed: %s \n", strerror(errno));
-    return NULL;
+    if (bytes_read == 0) {
+      goto cleanup_connection;
+    }
+
+    len += bytes_read;
+
+    ssize_t header_end_idx = find_header_end(buf, len);
+
+    // no headers delimiter found, skip to recv
+    if (header_end_idx != -1) {
+      if (req_body != NULL) {
+        clean_req_body(req_body);
+        req_body = NULL;
+      }
+
+      req_body = parse_buffered_request_body(buf, len, header_end_idx);
+
+      if (req_body == NULL) {
+        goto cleanup_connection;
+      }
+
+      if (!req_body->partial) {
+        size_t req_len = header_end_idx + 4 + req_body->length;
+        req_params =
+            parse_buffered_request_params(buf, req_len, header_end_idx);
+
+        if (req_params == NULL) {
+          goto cleanup_connection;
+        }
+
+        res = handle_request(req_body, req_params, srv_opts);
+
+        clean_req_body(req_body);
+        clean_req_param(req_params);
+        req_body = NULL;
+        req_params = NULL;
+
+        if (res != NULL) {
+          send(client_fd, res->content, res->size, 0);
+          clean_response(res);
+          res = NULL;
+        }
+
+        size_t leftover = len - req_len;
+
+        if (leftover > 0) {
+          memmove(buf, buf + req_len, leftover);
+        }
+
+        len = leftover;
+      }
+    }
+
+    free_bytes = cap - len;
+
+    // buffer is full
+    if (free_bytes == 0) {
+      if (cap >= MAX_REQUEST_SIZE) {
+        goto cleanup_connection;
+      }
+
+      size_t next_cap = cap * 2;
+
+      if (next_cap >= MAX_REQUEST_SIZE) {
+        next_cap = MAX_REQUEST_SIZE;
+      }
+
+      char *grown = realloc(buf, next_cap);
+      if (!grown) {
+        goto cleanup_connection;
+      }
+
+      buf = grown;
+      cap = next_cap;
+      free_bytes = cap - len;
+    }
+
+    to_read = free_bytes < RECV_CHUNK_SIZE ? free_bytes : RECV_CHUNK_SIZE;
   }
 
-  send(client_fd, response, response_len, 0);
+cleanup_connection:
+  if (req_body != NULL) {
+    clean_req_body(req_body);
+  }
+  if (req_params != NULL) {
+    clean_req_param(req_params);
+  }
+  if (res != NULL) {
+    clean_response(res);
+  }
   close(client_fd);
   free(client_fd_ptr);
-  free(response);
-
+  free(conn_ctx);
+  free(buf);
   return NULL;
 }
 
@@ -554,8 +771,13 @@ int main(int argc, char **argv) {
 
   server_opts *srv_opts = get_server_opts(argc, argv);
 
-  // You can use print statements as follows for debugging, they'll be visible
-  // when running tests.
+  if (srv_opts == NULL) {
+    free(srv_opts);
+    return 1;
+  }
+
+  // You can use print statements as follows for debugging, they'll be
+  // visible when running tests.
   printf("Logs from your program will appear here!\n");
 
   int server_fd;
@@ -617,7 +839,7 @@ int main(int argc, char **argv) {
 
     if (client_fd_ptr == NULL) {
       free(srv_opts);
-      printf("malloc failed: %s \n", strerror(errno));
+      fprintf(stderr, "Malloc failed\n");
       return 1;
     }
 
@@ -626,21 +848,22 @@ int main(int argc, char **argv) {
 
     pthread_t tid;
 
-    request_ctx *req_ctx = malloc(sizeof(*req_ctx));
+    connection_ctx *conn_ctx = malloc(sizeof(*conn_ctx));
 
-    if (req_ctx == NULL) {
+    if (conn_ctx == NULL) {
       free(client_fd_ptr);
       free(srv_opts);
-      printf("Malloc failed: %s \n", strerror(errno));
+      fprintf(stderr, "Malloc failed\n");
       return 1;
     }
 
-    req_ctx->client_fd = client_fd_ptr;
-    req_ctx->opts = srv_opts;
+    conn_ctx->client_fd = client_fd_ptr;
+    conn_ctx->opts = srv_opts;
 
-    if (pthread_create(&tid, NULL, handle_request, req_ctx) != 0) {
-      cleanup_res(req_ctx);
+    if (pthread_create(&tid, NULL, handle_connection, conn_ctx) != 0) {
       printf("Failure: %s \n", strerror(errno));
+      free(conn_ctx);
+      free(client_fd_ptr);
       return 1;
     } else {
       pthread_detach(tid);
