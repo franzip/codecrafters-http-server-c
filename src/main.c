@@ -47,6 +47,7 @@ typedef struct request_params {
   char *method;
   char *compression;
   char *user_agent;
+  unsigned int close_connection : 1;
 } request_params;
 
 typedef struct request_body {
@@ -291,6 +292,7 @@ request_body *parse_buffered_request_body(char *buf_req, size_t len,
 
   while (content_ptr[end] != '\0' &&
          !isspace((unsigned char)content_ptr[end])) {
+    // non-numerical value for the header
     if (!isdigit((unsigned char)content_ptr[end])) {
       free(result);
       return NULL;
@@ -300,6 +302,7 @@ request_body *parse_buffered_request_body(char *buf_req, size_t len,
 
   char *end_ptr = NULL;
 
+  // the actual numerical value for the header
   long parsed_size = strtol(content_ptr, &end_ptr, 10);
 
   if (parsed_size < 0) {
@@ -309,8 +312,10 @@ request_body *parse_buffered_request_body(char *buf_req, size_t len,
 
   result->length = (size_t)parsed_size;
 
+  // skip \r\n\r\n
   size_t body_offset = header_end + 4;
 
+  // current TCP frame does not contain the whole body
   if (body_offset + (size_t)parsed_size > len) {
     result->partial = 1;
     return result;
@@ -329,6 +334,42 @@ request_body *parse_buffered_request_body(char *buf_req, size_t len,
   }
 
   return result;
+}
+
+unsigned int should_close_connection(char *req_buf, size_t header_end) {
+  if (req_buf == NULL) {
+    return 1;
+  }
+
+  char saved = req_buf[header_end];
+  req_buf[header_end] = '\0';
+
+  char *conn_opt_ptr = strstr(req_buf, "Connection:");
+
+  req_buf[header_end] = saved;
+
+  if (conn_opt_ptr == NULL) {
+    return 0;
+  }
+
+  conn_opt_ptr += strlen("Connection:");
+
+  while (*conn_opt_ptr == ' ' || *conn_opt_ptr == '\t') {
+    conn_opt_ptr++;
+  }
+
+  const char *close = "close";
+  size_t i = 0;
+
+  while (conn_opt_ptr[i] != '\0' && close[i] != '\0' &&
+         !isspace((unsigned char)conn_opt_ptr[i])) {
+    if (conn_opt_ptr[i] != close[i]) {
+      return 0;
+    }
+    i++;
+  }
+
+  return 1;
 }
 
 char *parse_encoding(char *req_buf, size_t req_len, size_t header_end) {
@@ -486,6 +527,8 @@ request_params *parse_buffered_request_params(char *req_buf, size_t req_len,
 
   char *user_agent = parse_user_agent(req_buf, header_end);
 
+  unsigned int close_connection = should_close_connection(req_buf, header_end);
+
   request_params *req = malloc(sizeof(*req));
 
   if (req == NULL) {
@@ -500,6 +543,7 @@ request_params *parse_buffered_request_params(char *req_buf, size_t req_len,
   req->url = url;
   req->compression = encoding;
   req->user_agent = user_agent;
+  req->close_connection = close_connection;
 
   return req;
 }
@@ -645,7 +689,7 @@ void *handle_connection(void *arg) {
   request_params *req_params = NULL;
   response *res = NULL;
 
-  ssize_t cap = RECV_CHUNK_SIZE;
+  size_t cap = RECV_CHUNK_SIZE;
   char *buf = malloc((size_t)cap);
 
   if (buf == NULL) {
@@ -655,9 +699,10 @@ void *handle_connection(void *arg) {
     fprintf(stderr, "Malloc failed\n");
     return NULL;
   }
-  ssize_t len = 0;
-  ssize_t free_bytes = cap - len;
-  ssize_t to_read = free_bytes < RECV_CHUNK_SIZE ? free_bytes : RECV_CHUNK_SIZE;
+
+  size_t len = 0;
+  size_t free_bytes = cap - len;
+  size_t to_read = free_bytes < RECV_CHUNK_SIZE ? free_bytes : RECV_CHUNK_SIZE;
 
   while (1) {
     ssize_t bytes_read = recv(client_fd, buf + len, to_read, 0);
@@ -670,44 +715,54 @@ void *handle_connection(void *arg) {
       goto cleanup_connection;
     }
 
-    len += bytes_read;
+    len += (size_t)bytes_read;
 
     ssize_t header_end_idx = find_header_end(buf, len);
 
-    // no headers delimiter found, skip to recv
+    // if no headers delimiter found, skip to recv for new TCP frame
     if (header_end_idx != -1) {
+      size_t header_end = (size_t)header_end_idx;
+
       if (req_body != NULL) {
         clean_req_body(req_body);
         req_body = NULL;
       }
 
-      req_body = parse_buffered_request_body(buf, len, header_end_idx);
+      req_body = parse_buffered_request_body(buf, len, header_end);
 
       if (req_body == NULL) {
         goto cleanup_connection;
       }
 
+      // if current frame does not contain whole body, skip to recv
       if (!req_body->partial) {
-        size_t req_len = header_end_idx + 4 + req_body->length;
-        req_params =
-            parse_buffered_request_params(buf, req_len, header_end_idx);
+        size_t req_len = header_end + 4 + req_body->length;
+        req_params = parse_buffered_request_params(buf, req_len, header_end);
 
         if (req_params == NULL) {
           goto cleanup_connection;
         }
 
+        unsigned int close_connection = req_params->close_connection;
+
         res = handle_request(req_body, req_params, srv_opts);
 
         clean_req_body(req_body);
-        clean_req_param(req_params);
         req_body = NULL;
-        req_params = NULL;
 
         if (res != NULL) {
           send(client_fd, res->content, res->size, 0);
           clean_response(res);
           res = NULL;
+          if (close_connection) {
+            clean_req_param(req_params);
+            req_params = NULL;
+            goto cleanup_connection;
+          }
         }
+
+        clean_req_param(req_params);
+        req_params = NULL;
 
         size_t leftover = len - req_len;
 
