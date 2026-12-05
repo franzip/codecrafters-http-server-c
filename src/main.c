@@ -266,6 +266,7 @@ response *make_response(const char *in_body, const char *status_code,
   }
 
   memcpy(response, headers, headers_len);
+  free(headers);
 
   if (has_content && should_compress) {
     memcpy(response + hdr_bytes, buf, content_size);
@@ -634,6 +635,7 @@ response *handle_request(const request_body *req_body,
 
     snprintf(full_path, needed, "%s%s", mount_path, filename);
 
+    printf("method: %s", method);
     if (strcmp(method, "GET") == 0) {
       FILE *fp = fopen(full_path, "r");
 
@@ -676,7 +678,7 @@ response *handle_request(const request_body *req_body,
       size_t nread = len > 0 ? fread(data, 1, len, fp) : 0;
       data[nread] = '\0';
 
-      response *res = make_response(data, HTTP_CREATED, MIME_OCTET, compression,
+      response *res = make_response(data, HTTP_OK, MIME_OCTET, compression,
                                     close_connection);
 
       fclose(fp);
