@@ -20,17 +20,12 @@
 #define ECHO_URI "/echo"
 #define USER_AGENT_URI "/user-agent"
 #define FILES_URI "/files/"
-#define HTTP_BAD_REQUEST "HTTP/1.1 400 Bad Request\r\n\r\n"
-#define HTTP_OK_EMPTY "HTTP/1.1 200 OK\r\n\r\n"
-#define HTTP_CREATED "HTTP/1.1 201 Created\r\n\r\n"
-#define HTTP_OK_COMPRESSED                                                     \
-  "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Encoding: "                  \
-  "gzip\r\nContent-Length: "                                                   \
-  "%zu\r\n\r\n"
-#define HTTP_OK                                                                \
-  "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: "                    \
-  "%zu\r\n\r\n"
-#define HTTP_NOT_FOUND "HTTP/1.1 404 Not Found\r\n\r\n"
+#define HTTP_OK "200 OK\r\n\r\n"
+#define HTTP_NOT_FOUND "404 Not Found\r\n\r\n"
+#define HTTP_BAD_REQUEST "400 Bad Request\r\n\r\n"
+#define HTTP_CREATED "201 Created\r\n\r\n"
+#define MIME_TEXT "text/plain"
+#define MIME_OCTET "application/octet-stream"
 
 typedef struct server_opts {
   char *file_path;
@@ -177,17 +172,19 @@ server_opts *get_server_opts(int argc, char **argv) {
   return opts;
 }
 
-response *make_response(const char *in_body, const char *content_type,
-                        const char *compression) {
+response *make_response(const char *in_body, const char *status_code,
+                        const char *mime_type, const char *compression,
+                        unsigned int close_connection) {
   response *res = malloc(sizeof(*res));
+  size_t content_size = (in_body != NULL) ? strlen(in_body) : 0;
+  unsigned int has_content = content_size > 0;
+
   char should_compress =
       compression != NULL && strcmp(compression, "gzip") == 0;
-  const char *fmt = should_compress ? HTTP_OK_COMPRESSED : HTTP_OK;
 
-  size_t content_size = strlen(in_body);
   unsigned char *buf = NULL;
 
-  if (should_compress) {
+  if (has_content && should_compress) {
     z_stream defstream;
     defstream.zalloc = Z_NULL;
     defstream.zfree = Z_NULL;
@@ -225,27 +222,52 @@ response *make_response(const char *in_body, const char *content_type,
     deflateEnd(&defstream);
   }
 
-  int hdr_len = snprintf(NULL, 0, fmt, content_type, content_size);
+  char *headers = NULL;
+  size_t headers_len = 0;
+  FILE *out = open_memstream(&headers, &headers_len);
 
-  if (hdr_len < 0) {
+  if (out == NULL) {
     free(res);
+    free(buf);
     return NULL;
   }
 
-  size_t hdr_bytes = (size_t)hdr_len;
+  fprintf(out, "HTTP/1.1 %s\r\n", status_code);
+
+  if (has_content) {
+    mime_type &&fprintf(out, "Content-Type: %s\r\n", mime_type);
+    should_compress &&fprintf(out, "Content-Encoding: gzip\r\n");
+    fprintf(out, "Content-Length: %zu\r\n", content_size);
+  }
+
+  if (close_connection) {
+    fprintf(out, "Connection: close\r\n");
+  }
+
+  fprintf(out, "\r\n");
+
+  if (fclose(out) != 0) {
+    free(headers);
+    free(res);
+    free(buf);
+    return NULL;
+  }
+
+  size_t hdr_bytes = (size_t)headers_len;
   size_t total_bytes = hdr_bytes + content_size;
 
   char *response = malloc(total_bytes + 1);
 
   if (response == NULL) {
     free(buf);
+    free(headers);
     free(res);
     return NULL;
   }
 
-  snprintf(response, hdr_bytes + 1, fmt, content_type, content_size);
+  memcpy(response, headers, headers_len);
 
-  if (should_compress) {
+  if (has_content && should_compress) {
     memcpy(response + hdr_bytes, buf, content_size);
     free(buf);
   } else {
@@ -554,17 +576,19 @@ response *handle_request(const request_body *req_body,
   const char *method = req_params->method;
   char *url = req_params->url;
   const char *compression = req_params->compression;
+  unsigned int close_connection = req_params->close_connection;
 
   if (method == NULL) {
     return NULL;
   }
 
   if (url == NULL) {
-    return http_literal(HTTP_NOT_FOUND);
+    return make_response("", HTTP_NOT_FOUND, MIME_TEXT, compression,
+                         close_connection);
   }
 
   if (match_root_endpoint(url)) {
-    return http_literal(HTTP_OK_EMPTY);
+    return make_response("", HTTP_OK, MIME_TEXT, compression, close_connection);
   }
 
   if (match_echo_endpoint(url)) {
@@ -573,16 +597,19 @@ response *handle_request(const request_body *req_body,
     const char *echoed = strtok(NULL, DELIMITER);
 
     if (echoed == NULL) {
-      return http_literal(HTTP_OK_EMPTY);
+      return http_literal(HTTP_OK);
     }
 
-    return make_response(echoed, "text/plain", compression);
+    return make_response(echoed, HTTP_OK, MIME_TEXT, compression,
+                         close_connection);
   }
 
   if (match_user_agent_endpoint(url)) {
     const char *user_agent =
         req_params->user_agent != NULL ? req_params->user_agent : "";
-    return make_response(user_agent, "text/plain", compression);
+
+    return make_response(user_agent, HTTP_OK, MIME_TEXT, compression,
+                         close_connection);
   }
 
   if (match_file_srv_endpoint(url, srv_opts->file_srv_mounted)) {
@@ -590,7 +617,8 @@ response *handle_request(const request_body *req_body,
     const char *filename = strtok(NULL, DELIMITER);
 
     if (filename == NULL) {
-      return http_literal(HTTP_NOT_FOUND);
+      return make_response("", HTTP_NOT_FOUND, MIME_TEXT, compression,
+                           close_connection);
     }
 
     const char *mount_path = srv_opts->file_path;
@@ -612,13 +640,15 @@ response *handle_request(const request_body *req_body,
       if (fp == NULL) {
         free(full_path);
 
-        return http_literal(HTTP_NOT_FOUND);
+        return make_response("", HTTP_NOT_FOUND, MIME_TEXT, compression,
+                             close_connection);
       }
 
       if (fseek(fp, 0, SEEK_END) != 0) {
         free(full_path);
         fclose(fp);
-        return http_literal(HTTP_NOT_FOUND);
+        return make_response("", HTTP_NOT_FOUND, MIME_TEXT, compression,
+                             close_connection);
       }
 
       long fsize = ftell(fp);
@@ -626,7 +656,8 @@ response *handle_request(const request_body *req_body,
       if (fsize < 0) {
         free(full_path);
         fclose(fp);
-        return http_literal(HTTP_NOT_FOUND);
+        return make_response("", HTTP_NOT_FOUND, MIME_TEXT, compression,
+                             close_connection);
       }
 
       size_t len = (size_t)fsize;
@@ -645,8 +676,8 @@ response *handle_request(const request_body *req_body,
       size_t nread = len > 0 ? fread(data, 1, len, fp) : 0;
       data[nread] = '\0';
 
-      response *res =
-          make_response(data, "application/octet-stream", compression);
+      response *res = make_response(data, HTTP_CREATED, MIME_OCTET, compression,
+                                    close_connection);
 
       fclose(fp);
       free(full_path);
@@ -655,7 +686,8 @@ response *handle_request(const request_body *req_body,
     } else if (strcmp(method, "POST") == 0) {
       if (req_body == NULL) {
         free(full_path);
-        return http_literal(HTTP_BAD_REQUEST);
+        return make_response("", HTTP_BAD_REQUEST, MIME_TEXT, compression,
+                             close_connection);
       }
 
       const char *body = req_body->body;
@@ -664,20 +696,24 @@ response *handle_request(const request_body *req_body,
 
       if (fp == NULL) {
         free(full_path);
-        return http_literal(HTTP_BAD_REQUEST);
+        return make_response("", HTTP_BAD_REQUEST, MIME_TEXT, compression,
+                             close_connection);
       }
 
       fwrite(body, 1, req_body->length, fp);
       fclose(fp);
       free(full_path);
-      return http_literal(HTTP_CREATED);
+      return make_response("", HTTP_CREATED, MIME_TEXT, compression,
+                           close_connection);
     } else {
       free(full_path);
-      return http_literal(HTTP_NOT_FOUND);
+      return make_response("", HTTP_NOT_FOUND, MIME_TEXT, compression,
+                           close_connection);
     }
   }
 
-  return http_literal(HTTP_NOT_FOUND);
+  return make_response("", HTTP_NOT_FOUND, MIME_TEXT, compression,
+                       close_connection);
 }
 
 void *handle_connection(void *arg) {
