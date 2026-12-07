@@ -1,9 +1,12 @@
 CC ?= cc
 CFLAGS ?= -std=c17 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -g
 LDFLAGS ?= -pthread
+DEPFLAGS = -MMD -MP
 
 SRCS := $(wildcard src/*.c)
+HDRS := $(wildcard src/*.h)
 OBJS := $(SRCS:.c=.o)
+DEPS := $(SRCS:.c=.d)
 
 LDLIBS += -lz
 BIN_DIR := build
@@ -20,8 +23,10 @@ $(BIN_DIR):
 $(SERVER): $(OBJS) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-%.o: %.c
-	$(CC) $(CFLAGS) $(LDFLAGS) -c $< -o $@
+%.o: %.c | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+-include $(DEPS)
 
 # Build and run the server locally
 run: $(SERVER)
@@ -29,7 +34,7 @@ run: $(SERVER)
 
 # Kill any running local instance of the server and start a fresh build
 restart:
-	@-pkill -f "$(SERVER)" 2>/dev/null || true
+	@-pkill -f "[./]$(SERVER)" 2>/dev/null || true
 	$(MAKE) run
 
 # Auto-rebuild and restart when any .c or .h file changes (requires `entr`)
@@ -42,7 +47,7 @@ watch:
 
 # Build a debug binary dedicated to runtime leak checking
 $(LEAK_BIN): $(SRCS) | $(BIN_DIR)
-	$(CC) $(CFLAGS) -O0 -fno-omit-frame-pointer $(LDFLAGS) -o $@ $(SRCS)
+	$(CC) $(CFLAGS) -O0 -fno-omit-frame-pointer $(LDFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 # Run leak checks under Valgrind (Linux) or `leaks` (macOS)
 leak: $(LEAK_BIN)
@@ -63,13 +68,13 @@ leak-check:
 		echo "cppcheck not found, skipping"; \
 	fi
 	@if command -v clang >/dev/null 2>&1; then \
-		clang --analyze $(CFLAGS) $(LDFLAGS) $(SRCS); \
+		clang --analyze $(CFLAGS) $(LDFLAGS) $(SRCS) $(LDLIBS); \
 	fi
 
-# Auto-format source files in place
+# Auto-format source and header files in place
 format:
 	@if command -v clang-format >/dev/null 2>&1; then \
-		clang-format -i $(SRCS); \
+		clang-format -i $(SRCS) $(HDRS); \
 	else \
 		echo "clang-format not found"; \
 	fi
@@ -77,7 +82,7 @@ format:
 lint:
 	@echo "--- clang-format check ---"
 	@if command -v clang-format >/dev/null 2>&1; then \
-		clang-format --dry-run --Werror $(SRCS); \
+		clang-format --dry-run --Werror $(SRCS) $(HDRS); \
 	else \
 		echo "clang-format not found, skipping"; \
 	fi
@@ -101,5 +106,5 @@ check-lint:
 	$(MAKE) leak-check
 
 clean:
-	rm -f $(OBJS) server
+	rm -f $(OBJS) $(DEPS) server
 	rm -rf $(BIN_DIR)
