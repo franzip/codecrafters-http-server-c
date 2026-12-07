@@ -2,6 +2,7 @@
 #define HTTP_RESPONSE_H
 
 #include <ctype.h>
+#include <stddef.h>
 
 #define HTTP_OK "200 OK"
 #define HTTP_NOT_FOUND "404 Not Found"
